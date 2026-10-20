@@ -179,7 +179,7 @@ class OdysseusBackbone:
 
 # ---------------------------------------------------------------------------
 def _model_only(ref: str) -> str:
-    """'nvidia_nim:meta/llama-3.3-70b-instruct' → 'meta/llama-3.3-70b-instruct'."""
+    """'nvidia_nim:nvidia/nemotron-3-ultra-550b-a55b' → 'nvidia/nemotron-…'."""
     head, sep, tail = ref.partition(":")
     if sep and head and "/" not in head and tail:
         return tail

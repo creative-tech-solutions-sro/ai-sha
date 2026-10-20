@@ -9,7 +9,7 @@ provider = "xai"
 model    = "grok-4"
 fallback = [
   "openrouter:x-ai/grok-4-fast:free",
-  "nvidia_nim:meta/llama-3.3-70b-instruct",
+  "nvidia_nim:nvidia/nemotron-3-ultra-550b-a55b",
   "groq:llama-3.3-70b-versatile",
 ]
 

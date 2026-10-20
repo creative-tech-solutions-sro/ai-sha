@@ -55,7 +55,7 @@ class AishaConfig:
 
     # core
     default_provider: str = "nvidia_nim"
-    default_model: str = "meta/llama-3.3-70b-instruct"
+    default_model: str = "nvidia/nemotron-3-ultra-550b-a55b"
     max_iterations: int = 40
     context_window: int = 64_000
     compression_threshold: float = 0.80
@@ -89,7 +89,7 @@ class AishaConfig:
 _DEFAULTS: dict[str, Any] = {
     "core": {
         "default_provider": "nvidia_nim",
-        "default_model": "meta/llama-3.3-70b-instruct",
+        "default_model": "nvidia/nemotron-3-ultra-550b-a55b",
         "max_iterations": 40,
         "context_window": 64_000,
         "compression_threshold": 0.80,
@@ -167,6 +167,47 @@ def load_dotenv(path: Path) -> dict[str, str]:
         if key:
             values[key] = val
     return values
+
+
+def write_env(path: Path, key: str, value: str | None) -> None:
+    """Set, replace, or remove ``KEY=VALUE`` in a .env file.
+
+    Preserves comments and unrelated lines; quotes the value when it
+    contains spaces or ``#`` so :func:`load_dotenv` round-trips it.
+    ``value=None`` removes the key entirely.
+    """
+    lines: list[str] = []
+    if path.is_file():
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+    rendered = ""
+    if value is not None:
+        needs_quote = (not value) or any(c in value for c in " \t#\"'")
+        rendered = f'{key}="{value}"' if needs_quote else f"{key}={value}"
+    out: list[str] = []
+    replaced = False
+    for line in lines:
+        stripped = line.strip()
+        name = ""
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            name = stripped.partition("=")[0].strip()
+        if name == key:
+            if value is not None and not replaced:
+                out.append(rendered)
+                replaced = True
+            continue          # drop old value / duplicate / cleared key
+        out.append(line)
+    if value is not None and not replaced:
+        if out and out[-1].strip():
+            out.append("")
+        out.append(rendered)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
 def load_config(root: Path | None = None) -> AishaConfig:

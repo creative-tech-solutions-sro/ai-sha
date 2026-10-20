@@ -32,10 +32,12 @@ import asyncio
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
 import threading
+import tomllib
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,6 +47,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .backbones.base import BackboneRequest
+from .bots.manifest import DEFAULT_SOUL
 from .core.events import (
     ErrorEvent,
     ModelComplete,
@@ -103,6 +106,86 @@ def _safe(obj: Any) -> Any:
         return obj
     except (TypeError, ValueError):
         return str(obj)
+
+
+def _mask_key(key: str | None) -> str | None:
+    """Never expose a full key over the wire — first4…last4 only."""
+    if not key:
+        return None
+    if len(key) <= 10:
+        return "•" * len(key)
+    return f"{key[:4]}…{key[-4:]}"
+
+
+_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
+_MENTION_RE = re.compile(r"@([A-Za-z0-9_-]+)")
+
+
+def _dump_toml(data: dict[str, Any]) -> str:
+    """Minimal TOML writer for bot/group manifests (flat tables only)."""
+    def val(v: Any) -> str:
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        if isinstance(v, (int, float)):
+            return str(v)
+        if isinstance(v, list):
+            return "[" + ", ".join(val(x) for x in v) + "]"
+        s = str(v).replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{s}"'
+
+    lines: list[str] = []
+    for k, v in data.items():
+        if not isinstance(v, dict):
+            lines.append(f"{k} = {val(v)}")
+    for k, v in data.items():
+        if isinstance(v, dict):
+            if lines and lines[-1] != "":
+                lines.append("")
+            lines.append(f"[{k}]")
+            for kk, vv in v.items():
+                lines.append(f"{kk} = {val(vv)}")
+    return "\n".join(lines) + "\n"
+
+
+def _groups_dir(app: Any) -> Path:
+    return app.config.resolve(app.config.bots_dir).parent / "groups"
+
+
+def read_groups(app: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    gdir = _groups_dir(app)
+    if gdir.is_dir():
+        for child in sorted(gdir.iterdir()):
+            f = child / "group.toml"
+            if not f.is_file():
+                continue
+            try:
+                with f.open("rb") as fh:
+                    d = tomllib.load(fh)
+            except (OSError, tomllib.TOMLDecodeError):
+                continue
+            g = d.get("group", {})
+            name = str(g.get("name") or child.name)
+            out.append({
+                "name": name,
+                "display": str(g.get("display") or name),
+                "description": str(g.get("description") or ""),
+                "members": [str(m) for m in g.get("members", []) or []],
+                "reply_mode": str(g.get("reply_mode") or "all"),
+            })
+    return out
+
+
+def _write_group(app: Any, g: dict[str, Any]) -> None:
+    gdir = _groups_dir(app) / g["name"]
+    gdir.mkdir(parents=True, exist_ok=True)
+    (gdir / "group.toml").write_text(_dump_toml({"group": {
+        "name": g["name"],
+        "display": g["display"],
+        "description": g["description"],
+        "members": g["members"],
+        "reply_mode": g["reply_mode"],
+    }}), encoding="utf-8")
 
 
 def _find_edge() -> str | None:
@@ -253,12 +336,30 @@ class WebUIServer:
             providers.append({
                 "id": p.id, "name": p.name, "api": p.api, "free": p.free_tier,
                 "key_env": p.api_key_env or "", "key": bool(p.key_present),
+                "key_mask": _mask_key(p.api_key) if p.key_present else None,
                 "models": len(p.models), "key_url": p.key_url or "",
             })
         models = [{"ref": f"{p.id}:{m.id}", "provider": p.id, "id": m.id,
                    "free": bool(m.free), "ctx": m.context}
                   for p, m in app.providers.list_models()]
-        routes: dict[str, str] = {}
+        bots = []
+        for info in app.manager.available():
+            d = dict(info)
+            bcfg = getattr(app.manager, "bots", {}).get(d.get("name", ""))
+            if bcfg is not None:
+                d.update({
+                    "provider": bcfg.provider,
+                    "model_id": bcfg.model,
+                    "fallback": list(bcfg.fallback),
+                    "prompt_file": bcfg.prompt_file,
+                    "memory_scope": bcfg.memory_scope,
+                    "allow_delegation": bcfg.allow_delegation,
+                    "max_parallel": bcfg.max_parallel,
+                    "tools_allow": bcfg.tools_allow or [],
+                    "tools_deny": bcfg.tools_deny or [],
+                })
+            bots.append(d)
+        routes: dict[str, list[str]] = {}
         for task, bb in (cfg.router or {}).items():
             routes.setdefault(bb, []).append(task)
         backbones = [{"id": b.id, "label": b.label,
@@ -273,7 +374,8 @@ class WebUIServer:
             "keys": keys,
             "providers": providers,
             "models": models,
-            "bots": app.manager.available(),
+            "bots": bots,
+            "groups": read_groups(app),
             "cron": app.cron.jobs(),
             "tasks": app.db.list_tasks(),
             "skills": [{"id": s.id, "scope": s.scope, "desc": s.summary()}
@@ -283,10 +385,14 @@ class WebUIServer:
             "backbones": backbones,
         }
 
-    async def ep_history(self, bot: str) -> dict[str, Any]:
+    async def ep_history(self, bot: str, group: str = "") -> dict[str, Any]:
         app = self.app
-        sid = app.db.get_or_create_session(bot, "dm")
-        return {"messages": [{"role": m["role"], "content": m["content"]}
+        if group:
+            sid = app.db.get_or_create_session("", f"group:{group}")
+        else:
+            sid = app.db.get_or_create_session(bot, "dm")
+        return {"messages": [{"role": m["role"], "content": m["content"],
+                              "name": m.get("name")}
                              for m in app.db.history(sid)]}
 
     async def ep_stream_chat(self, body: dict[str, Any], emit) -> None:
@@ -304,8 +410,12 @@ class WebUIServer:
             return
 
         approve = self._make_approve(emit, auto)
-        ctx = self._tool_ctx(bot, thread, approve)
         try:
+            group = str(body.get("group") or "").strip().lstrip("@")
+            if group:
+                await self._stream_group(group, prompt, emit, approve, model)
+                return
+            ctx = self._tool_ctx(bot, thread, approve)
             if bot:
                 events = app.manager.run_turn(
                     bot, prompt, thread=thread, approve=approve,
@@ -332,6 +442,222 @@ class WebUIServer:
             emit({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
         finally:
             emit({"type": "done"})
+
+    # -- groups -----------------------------------------------------------
+    async def _stream_group(self, name: str, prompt: str, emit, approve,
+                            model) -> None:
+        """One group message: route to mentioned members (or reply_mode)."""
+        app = self.app
+        groups = {g["name"]: g for g in read_groups(app)}
+        g = groups.get(name)
+        if g is None:
+            raise ValueError(f"unknown group '{name}'")
+        bots = getattr(app.manager, "bots", {})
+        members = [m for m in g["members"] if m in bots]
+        if not members:
+            raise ValueError(f"group '{name}' has no loaded bots")
+        mentioned = [t for t in dict.fromkeys(_MENTION_RE.findall(prompt))
+                     if t in members]
+        mode = g["reply_mode"]
+        if mentioned:
+            targets = mentioned
+        elif mode == "mention":
+            emit({"type": "status",
+                  "message": "no @mention — try "
+                             + ", ".join("@" + m for m in members)})
+            return
+        elif mode == "moderator":
+            targets = members[:1]
+        else:
+            targets = members
+
+        sid = app.db.get_or_create_session("", f"group:{name}")
+        app.db.add_message(sid, "user", prompt)
+        emit({"type": "group_targets", "group": name, "targets": targets})
+        for botname in targets:
+            emit({"type": "bot_start", "bot": botname})
+            parts: list[str] = []
+            events = app.manager.run_turn(
+                botname, prompt, thread=f"group:{name}", approve=approve,
+                interactive=True, model_ref=model, persist=False)
+            try:
+                async for ev in events:
+                    d = event_to_dict(ev)
+                    if not d:
+                        continue
+                    if d.get("type") == "text":
+                        parts.append(d.get("text", ""))
+                    d["bot"] = botname
+                    emit(d)
+            except Exception as exc:  # noqa: BLE001
+                emit({"type": "error",
+                      "message": f"@{botname}: {type(exc).__name__}: {exc}",
+                      "bot": botname})
+            text = "".join(parts).strip()
+            if text:
+                app.db.add_message(sid, "assistant", text, name=botname)
+            emit({"type": "bot_end", "bot": botname, "text": bool(text)})
+
+    # -- bot builder --------------------------------------------------------
+    @staticmethod
+    def _bot_toml_body(body: dict[str, Any], name: str,
+                       existing: dict[str, Any] | None) -> dict[str, Any]:
+        data: dict[str, Any] = dict(existing) if existing else {}
+
+        b = dict(data.get("bot") or {})
+        b["name"] = name
+        b["display"] = str(body.get("display") or name)
+        b["description"] = str(body.get("description") or "")
+        if not existing:
+            b.setdefault("master_prompt", "SOUL.md")
+            b.setdefault("enabled", True)
+        data["bot"] = b
+
+        m = dict(data.get("model") or {})
+        m["provider"] = str(body.get("provider") or "")
+        m["model"] = str(body.get("model") or "")
+        if not existing and body.get("fallback"):
+            m["fallback"] = [str(x) for x in body["fallback"]]
+        data["model"] = m
+
+        if "skills" in body:
+            s = dict(data.get("skills") or {})
+            s["global"] = [str(x) for x in (body.get("skills") or [])]
+            data["skills"] = s
+
+        msg = dict(data.get("messaging") or {})
+        if "max_hops" in body:
+            hops = int(body.get("max_hops") or 4)
+            if not 0 <= hops <= 8:
+                raise ValueError("max_hops must be 0-8")
+            msg["max_hops"] = hops
+        if "allow_delegation" in body:
+            msg["allow_delegation"] = bool(body.get("allow_delegation"))
+        if not existing:
+            msg.setdefault("allow_from", [])
+            msg.setdefault("max_parallel", 2)
+        data["messaging"] = msg
+        return data
+
+    async def ep_bot_create(self, body: dict[str, Any]) -> dict[str, Any]:
+        app = self.app
+        name = str(body.get("name") or "").strip().lower()
+        if not _NAME_RE.match(name):
+            raise ValueError("name must match [a-z0-9][a-z0-9_-]{0,30}")
+        bots_dir = app.config.resolve(app.config.bots_dir)
+        target = bots_dir / name
+        if target.exists():
+            raise ValueError(f"bot '{name}' already exists")
+        data = self._bot_toml_body(body, name, existing=None)
+        target.mkdir(parents=True)
+        (target / "bot.toml").write_text(_dump_toml(data), encoding="utf-8")
+        soul = str(body.get("prompt") or "").strip() or DEFAULT_SOUL
+        (target / "SOUL.md").write_text(soul + "\n", encoding="utf-8")
+        app.manager.load()
+        return {"ok": True, "name": name}
+
+    async def ep_bot_update(self, body: dict[str, Any]) -> dict[str, Any]:
+        app = self.app
+        name = str(body.get("name") or "").strip().lower().lstrip("@")
+        if not _NAME_RE.match(name):
+            raise ValueError("invalid bot name")
+        bots_dir = app.config.resolve(app.config.bots_dir)
+        path = bots_dir / name / "bot.toml"
+        if not path.is_file():
+            raise ValueError(f"unknown bot '{name}'")
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+        data = self._bot_toml_body(body, name, existing=data)
+        path.write_text(_dump_toml(data), encoding="utf-8")
+        prompt = str(body.get("prompt") or "")
+        if prompt.strip():
+            soul_name = str((data.get("bot") or {}).get("master_prompt")
+                            or "SOUL.md")
+            (bots_dir / name / soul_name).write_text(
+                prompt.rstrip() + "\n", encoding="utf-8")
+        app.manager.load()
+        return {"ok": True, "name": name}
+
+    def ep_bot_soul(self, name: str) -> dict[str, Any]:
+        """Read a bot's master prompt file for the settings modal."""
+        app = self.app
+        key = str(name).strip().lower().lstrip("@")
+        cfg = getattr(app.manager, "bots", {}).get(key)
+        bots_dir = app.config.resolve(app.config.bots_dir)
+        fname = (cfg.prompt_file if cfg else "SOUL.md") or "SOUL.md"
+        f = bots_dir / key / fname
+        text = ""
+        if f.is_file():
+            text = f.read_text(encoding="utf-8")
+        return {"name": key, "file": fname, "content": text}
+
+    # -- group CRUD ----------------------------------------------------------
+    async def ep_group_save(self, body: dict[str, Any]) -> dict[str, Any]:
+        app = self.app
+        name = str(body.get("name") or "").strip().lower()
+        if not _NAME_RE.match(name):
+            raise ValueError("group name must match [a-z0-9][a-z0-9_-]{0,30}")
+        mode = str(body.get("reply_mode") or "all")
+        if mode not in ("all", "mention", "moderator"):
+            raise ValueError("reply_mode must be all|mention|moderator")
+        known = set(getattr(app.manager, "bots", {}))
+        members: list[str] = []
+        for m in body.get("members") or []:
+            m = str(m).lstrip("@")
+            if m in known and m not in members:
+                members.append(m)
+        existing = {g["name"]: g for g in read_groups(app)}.get(name)
+        if existing is None and not members:
+            raise ValueError("pick at least one bot for the group")
+        if "members" in body and not members:
+            raise ValueError("pick at least one bot for the group")
+        g = {
+            "name": name,
+            "display": str(body.get("display") or "")
+            or (existing["display"] if existing else name),
+            "description": str(body.get("description") or "")
+            or (existing["description"] if existing else ""),
+            "members": members if ("members" in body or not existing)
+            else existing["members"],
+            "reply_mode": mode if "reply_mode" in body
+            else (existing["reply_mode"] if existing else "all"),
+        }
+        _write_group(app, g)
+        return {"ok": True, "group": g, "created": existing is None}
+
+    def ep_group_delete(self, name: str) -> dict[str, Any]:
+        f = _groups_dir(self.app) / name / "group.toml"
+        if f.is_file():
+            f.unlink()
+            try:
+                f.parent.rmdir()
+            except OSError:
+                pass
+            return {"removed": True}
+        return {"removed": False}
+
+    async def ep_provider_key(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Set or clear a provider API key (live env + <root>/.env)."""
+        from .config import write_env
+        from .providers.registry import ProviderError
+
+        pid = str(body.get("id") or "")
+        key = str(body.get("key") or "").strip()
+        try:
+            p = self.app.providers.get(pid)
+        except ProviderError as exc:
+            raise ValueError(str(exc)) from exc
+        if not p.api_key_env:
+            raise ValueError(f"provider '{pid}' has no API key environment variable")
+        env = p.api_key_env
+        if key:
+            os.environ[env] = key
+            write_env(self.app.config.root / ".env", env, key)
+        else:
+            os.environ.pop(env, None)
+            write_env(self.app.config.root / ".env", env, None)
+        return {"ok": True, "set": bool(key), "env": env,
+                "key_mask": _mask_key(os.environ.get(env))}
 
     async def ep_bot_send(self, body: dict[str, Any]) -> dict[str, Any]:
         to = str(body.get("to") or "").lstrip("@")
@@ -471,9 +797,14 @@ def _make_handler(uiserver: WebUIServer):
                 if url.path == "/api/state":
                     return self._json(uiserver.call(uiserver.ep_state()))
                 if url.path == "/api/history":
-                    bot = (parse_qs(url.query).get("bot") or [""])[0]
+                    q = parse_qs(url.query)
+                    bot = (q.get("bot") or [""])[0]
+                    group = (q.get("group") or [""])[0]
                     return self._json(
-                        uiserver.call(uiserver.ep_history(bot)))
+                        uiserver.call(uiserver.ep_history(bot, group)))
+                if url.path == "/api/bot/soul":
+                    name = (parse_qs(url.query).get("name") or [""])[0]
+                    return self._json(uiserver.ep_bot_soul(name))
                 self._json({"error": "not found"}, 404)
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
@@ -504,10 +835,29 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json(
                         uiserver.call(uiserver.ep_provider_test(body),
                                       timeout=180.0))
+                if path == "/api/provider/key":
+                    try:
+                        return self._json(uiserver.call(
+                            uiserver.ep_provider_key(body)))
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
                 if path == "/api/backbone/test":
                     return self._json(
                         uiserver.call(uiserver.ep_backbone_test(),
                                       timeout=120.0))
+                if path in ("/api/bot/create", "/api/bot/update"):
+                    ep = (uiserver.ep_bot_create if path.endswith("create")
+                          else uiserver.ep_bot_update)
+                    try:
+                        return self._json(uiserver.call(ep(body)))
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
+                if path == "/api/group/save":
+                    try:
+                        return self._json(
+                            uiserver.call(uiserver.ep_group_save(body)))
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
                 if path in ("/api/skill/approve", "/api/skill/reject"):
                     action = path.rsplit("/", 1)[1]
                     return self._json(uiserver.call(
@@ -521,6 +871,8 @@ def _make_handler(uiserver: WebUIServer):
             parts = url.path.strip("/").split("/")
             if len(parts) == 3 and parts[:2] == ["api", "cron"]:
                 return self._json(uiserver.ep_cron_remove(parts[2]))
+            if len(parts) == 3 and parts[:2] == ["api", "group"]:
+                return self._json(uiserver.ep_group_delete(parts[2]))
             self._json({"error": "not found"}, 404)
 
         # -- helpers ----------------------------------------------------

@@ -22,7 +22,7 @@ def test_load_config_uses_defaults(tmp_path: Path, monkeypatch):
     root.mkdir()
     cfg = load_config(root)
     assert cfg.default_provider == "nvidia_nim"
-    assert cfg.default_model == "meta/llama-3.3-70b-instruct"
+    assert cfg.default_model == "nvidia/nemotron-3-ultra-550b-a55b"
     assert cfg.approval.mode == "dangerous"
     assert cfg.router["default"] == "native"
     assert cfg.router["code"] == "opencode"

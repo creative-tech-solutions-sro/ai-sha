@@ -46,14 +46,36 @@ class FakeLoop:
 
 
 class FakeManager:
-    def __init__(self) -> None:
+    """Mimics BotManager — loads real bot dirs from disk, records run_turn."""
+
+    def __init__(self, cfg=None) -> None:
+        self.cfg = cfg
         self.bots: dict[str, Any] = {}
+        self.turns: list[str] = []
+        if cfg is not None:
+            self.load()
+
+    def load(self) -> dict[str, Any]:
+        from aisha.bots.manifest import load_bots
+
+        if self.cfg is not None:
+            self.bots = load_bots(self.cfg.resolve(self.cfg.bots_dir))
+        return self.bots
+
+    def get(self, name: str) -> Any:
+        key = str(name).strip().lstrip("@")
+        if key not in self.bots:
+            raise KeyError(key)
+        return self.bots[key]
 
     def available(self) -> list[dict[str, Any]]:
-        return [{"name": "helper", "display": "Helper", "model": "nvidia_nim:x",
-                  "skills": ["summarize"], "description": "helps", "max_hops": 4}]
+        return [{"name": n, "display": b.display, "model": b.model_ref or "default",
+                 "skills": ["summarize"] if n == "helper" else [],
+                 "description": b.description, "max_hops": 4}
+                for n, b in self.bots.items()]
 
     async def run_turn(self, bot: str, prompt: str, **kwargs: Any):
+        self.turns.append(bot)
         yield TextDelta(f"bot {bot} says: {prompt}")
         yield RunFinished(reason="stop")
 
@@ -90,7 +112,7 @@ class FakeApp:
         self.config.ensure_dirs()
         self.db = Database(cfg.data_dir / "aisha.db")
         self.loop = FakeLoop()
-        self.manager = FakeManager()
+        self.manager = FakeManager(cfg)
         self.cron = Scheduler(cfg, self.db, self.manager)  # type: ignore[arg-type]
         self.skills = FakeSkills()
         self.providers = FakeProviders()
@@ -103,8 +125,23 @@ class FakeApp:
         return FakeRouter()
 
 
+HELPER_TOML = (
+    '[bot]\n'
+    'name = "helper"\n'
+    'display = "Helper"\n'
+    'description = "helps"\n'
+    '\n'
+    '[model]\n'
+    'provider = "nvidia_nim"\n'
+    'model = "nvidia/nemotron-3-ultra-550b-a55b"\n'
+)
+
+
 @pytest.fixture
 def server(cfg):
+    bot_dir = cfg.resolve(cfg.bots_dir) / "helper"
+    bot_dir.mkdir(parents=True)
+    (bot_dir / "bot.toml").write_text(HELPER_TOML, encoding="utf-8")
     app = FakeApp(cfg)
     srv = WebUIServer(app, port=0)
     srv.start()
@@ -139,8 +176,8 @@ def test_state_shape(base: str) -> None:
     r = httpx.get(base + "/api/state", timeout=10)
     assert r.status_code == 200
     data = r.json()
-    for key in ("version", "bots", "cron", "tasks", "providers", "models",
-                "backbones", "keys"):
+    for key in ("version", "bots", "groups", "cron", "tasks", "providers",
+                "models", "backbones", "keys"):
         assert key in data
     assert data["bots"][0]["name"] == "helper"
     assert data["default_model"].startswith("nvidia_nim:")
@@ -244,3 +281,176 @@ def test_event_to_dict_mapping() -> None:
     ev = event_to_dict(UsageEvent(Usage(10, 20)))
     assert (ev["in"], ev["out"]) == (10, 20)
     assert event_to_dict(RunFinished("stop", "s"))["type"] == "finished"
+
+
+# ---------------------------------------------------------------------------
+# bot builder
+# ---------------------------------------------------------------------------
+
+
+def _frames(raw: str) -> list[dict[str, Any]]:
+    import json
+
+    return [json.loads(line[6:]) for line in raw.split("\n")
+            if line.startswith("data: ")]
+
+
+def test_bot_create(base: str, cfg) -> None:
+    r = httpx.post(base + "/api/bot/create", timeout=10, json={
+        "name": "scribe", "display": "Scribe", "description": "writes",
+        "provider": "nvidia_nim", "model": "stepfun-ai/step-5-preview",
+        "skills": ["summarize"], "max_hops": 2, "prompt": "You are scribe."})
+    assert r.status_code == 200 and r.json()["ok"] is True
+    bdir = cfg.resolve(cfg.bots_dir) / "scribe"
+    assert (bdir / "bot.toml").is_file()
+    assert (bdir / "SOUL.md").is_file()
+    assert "You are scribe." in (bdir / "SOUL.md").read_text(encoding="utf-8")
+    state = httpx.get(base + "/api/state", timeout=10).json()
+    names = [b["name"] for b in state["bots"]]
+    assert "scribe" in names and "helper" in names
+    scribe = next(b for b in state["bots"] if b["name"] == "scribe")
+    assert scribe["provider"] == "nvidia_nim"
+    assert scribe["model_id"] == "stepfun-ai/step-5-preview"
+    assert scribe["description"] == "writes"
+
+
+def test_bot_create_invalid_name(base: str) -> None:
+    r = httpx.post(base + "/api/bot/create", timeout=10,
+                   json={"name": "Bad Name!"})
+    assert r.status_code == 400
+
+
+def test_bot_create_duplicate(base: str) -> None:
+    r = httpx.post(base + "/api/bot/create", timeout=10,
+                   json={"name": "helper"})
+    assert r.status_code == 400
+
+
+def test_bot_update_and_soul(base: str, cfg) -> None:
+    httpx.post(base + "/api/bot/create", timeout=10, json={
+        "name": "scribe", "display": "Scribe", "skills": [], "prompt": "v1"})
+    r = httpx.post(base + "/api/bot/update", timeout=10, json={
+        "name": "scribe", "display": "Scribe2", "max_hops": 6,
+        "allow_delegation": False, "prompt": "v2 soul"})
+    assert r.status_code == 200 and r.json()["ok"] is True
+    state = httpx.get(base + "/api/state", timeout=10).json()
+    scribe = next(b for b in state["bots"] if b["name"] == "scribe")
+    assert scribe["display"] == "Scribe2"
+    assert scribe["allow_delegation"] is False
+    soul = httpx.get(base + "/api/bot/soul", params={"name": "scribe"},
+                     timeout=10)
+    assert soul.json()["content"].strip() == "v2 soul"
+
+
+def test_bot_update_unknown_400(base: str) -> None:
+    r = httpx.post(base + "/api/bot/update", timeout=10,
+                   json={"name": "ghost", "display": "Ghost"})
+    assert r.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# groups
+# ---------------------------------------------------------------------------
+
+
+def _mk_group(base: str, name: str = "team", members: tuple[str, ...] = ("helper",),
+              mode: str = "all") -> httpx.Response:
+    return httpx.post(base + "/api/group/save", timeout=10, json={
+        "name": name, "display": "Team", "description": "test room",
+        "members": list(members), "reply_mode": mode})
+
+
+def test_group_create_state_update_delete(base: str, cfg) -> None:
+    r = _mk_group(base)
+    assert r.status_code == 200 and r.json()["created"] is True
+    gfile = cfg.root / "groups" / "team" / "group.toml"
+    assert gfile.is_file()
+    state = httpx.get(base + "/api/state", timeout=10).json()
+    g = next(x for x in state["groups"] if x["name"] == "team")
+    assert g["members"] == ["helper"] and g["reply_mode"] == "all"
+
+    r = _mk_group(base, mode="mention")
+    assert r.json()["created"] is False
+    state = httpx.get(base + "/api/state", timeout=10).json()
+    g = next(x for x in state["groups"] if x["name"] == "team")
+    assert g["reply_mode"] == "mention"
+
+    r = httpx.delete(base + "/api/group/team", timeout=10)
+    assert r.json()["removed"] is True
+    assert not gfile.exists()
+    state = httpx.get(base + "/api/state", timeout=10).json()
+    assert all(x["name"] != "team" for x in state["groups"])
+
+
+def test_group_needs_members(base: str) -> None:
+    r = httpx.post(base + "/api/group/save", timeout=10,
+                   json={"name": "lonely", "members": []})
+    assert r.status_code == 400
+
+
+def test_group_bad_mode(base: str) -> None:
+    r = httpx.post(base + "/api/group/save", timeout=10,
+                   json={"name": "weird", "members": ["helper"],
+                         "reply_mode": "yolo"})
+    assert r.status_code == 400
+
+
+def test_group_chat_mention_routing(base: str, server: WebUIServer) -> None:
+    _mk_group(base, mode="mention")
+    with httpx.stream("POST", base + "/api/chat", timeout=15,
+                      json={"prompt": "@helper hi team", "group": "team"}) as r:
+        raw = r.read().decode("utf-8")
+    evs = _frames(raw)
+    types = [e["type"] for e in evs]
+    assert types[-1] == "done"
+    gt = next(e for e in evs if e["type"] == "group_targets")
+    assert gt["targets"] == ["helper"]
+    bs = next(e for e in evs if e["type"] == "bot_start")
+    assert bs["bot"] == "helper"
+    assert "bot helper says: @helper hi team" in raw
+    assert server.app.manager.turns == ["helper"]
+
+
+def test_group_chat_no_mention_hints(base: str, server: WebUIServer) -> None:
+    _mk_group(base, mode="mention")
+    with httpx.stream("POST", base + "/api/chat", timeout=15,
+                      json={"prompt": "anyone there?", "group": "team"}) as r:
+        raw = r.read().decode("utf-8")
+    evs = _frames(raw)
+    types = [e["type"] for e in evs]
+    assert "no @mention" in raw
+    assert "bot_start" not in types
+    assert server.app.manager.turns == []
+    assert types[-1] == "done"
+
+
+def test_group_chat_all_mode(base: str, server: WebUIServer) -> None:
+    _mk_group(base, mode="all")
+    with httpx.stream("POST", base + "/api/chat", timeout=15,
+                      json={"prompt": "thoughts?", "group": "team"}) as r:
+        raw = r.read().decode("utf-8")
+    evs = _frames(raw)
+    gt = next(e for e in evs if e["type"] == "group_targets")
+    assert gt["targets"] == ["helper"]
+    assert server.app.manager.turns == ["helper"]
+
+
+def test_group_chat_unknown_group(base: str) -> None:
+    with httpx.stream("POST", base + "/api/chat", timeout=15,
+                      json={"prompt": "hi", "group": "nope"}) as r:
+        raw = r.read().decode("utf-8")
+    assert "unknown group" in raw
+    assert '"done"' in raw
+
+
+def test_group_history_persists_sender(base: str, server: WebUIServer) -> None:
+    _mk_group(base)
+    with httpx.stream("POST", base + "/api/chat", timeout=15,
+                      json={"prompt": "hello all", "group": "team"}) as r:
+        r.read()
+    r = httpx.get(base + "/api/history", params={"group": "team"}, timeout=10)
+    assert r.status_code == 200
+    msgs = r.json()["messages"]
+    assert msgs[0]["role"] == "user" and msgs[0]["content"] == "hello all"
+    assert msgs[1]["role"] == "assistant" and msgs[1]["name"] == "helper"
+    assert "bot helper says" in msgs[1]["content"]

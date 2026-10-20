@@ -36,6 +36,8 @@ def catalog(monkeypatch) -> dict:
                 "api_key_env": "NVIDIA_API_KEY",
                 "free_tier": True,
                 "models": [
+                    {"id": "nvidia/nemotron-3-ultra-550b-a55b",
+                     "context": 200000, "free": True, "tools": True},
                     {"id": "meta/llama-3.3-70b-instruct", "context": 128000,
                      "free": True, "tools": True},
                     {"id": "deepseek-ai/deepseek-r1", "context": 131072,
@@ -76,7 +78,7 @@ def test_registry_loads_providers(cfg, catalog):
     assert set(r.providers) == {"nvidia_nim", "groq", "anthropic"}
     nim = r.get("nvidia_nim")
     assert nim.free_tier is True
-    assert len(nim.models) == 2
+    assert len(nim.models) == 3
     assert nim.api_key_env == "NVIDIA_API_KEY"
 
 
@@ -116,7 +118,7 @@ def test_resolve_default_when_none(cfg, catalog, monkeypatch):
     monkeypatch.setenv("NVIDIA_API_KEY", "k")
     r = ProviderRegistry(cfg)
     resolved = r.resolve(None)
-    assert resolved.ref == "nvidia_nim:meta/llama-3.3-70b-instruct"
+    assert resolved.ref == "nvidia_nim:nvidia/nemotron-3-ultra-550b-a55b"
 
 
 def test_resolve_unknown_model_raises(cfg, catalog):

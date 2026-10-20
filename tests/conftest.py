@@ -26,7 +26,7 @@ def cfg(tmp_path: Path) -> AishaConfig:
         home=home,
         data_dir=home / "data",
         default_provider="nvidia_nim",
-        default_model="meta/llama-3.3-70b-instruct",
+        default_model="nvidia/nemotron-3-ultra-550b-a55b",
         max_iterations=8,
         context_window=64_000,
         bots_dir=Path("bots"),

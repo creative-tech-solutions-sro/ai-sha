@@ -1,0 +1,19 @@
+[bot]
+name = "researcher"
+display = "Researcher"
+description = "Finds and summarizes info (UI-created bot)"
+master_prompt = "SOUL.md"
+enabled = true
+
+[model]
+provider = "nvidia_nim"
+model = "stepfun-ai/step-5-preview"
+
+[skills]
+global = ["web-research"]
+
+[messaging]
+max_hops = 4
+allow_delegation = true
+allow_from = []
+max_parallel = 2

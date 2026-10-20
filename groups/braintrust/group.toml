@@ -1,0 +1,6 @@
+[group]
+name = "braintrust"
+display = "Brain Trust"
+description = "cross-discipline room (UI-created)"
+members = ["coder", "researcher"]
+reply_mode = "all"

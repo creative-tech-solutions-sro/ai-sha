@@ -3,7 +3,7 @@
 
 [core]
 default_provider = "nvidia_nim"          # free API key: https://build.nvidia.com
-default_model    = "meta/llama-3.3-70b-instruct"
+default_model    = "nvidia/nemotron-3-ultra-550b-a55b"
 max_iterations   = 40
 context_window   = 64000
 compression_threshold = 0.80
@@ -46,7 +46,7 @@ enabled = false                          # enable once an Odysseus workspace run
 # ── Per-provider overrides (keys come from env, see .env.example) ────────
 [providers.nvidia_nim]
 enabled = true
-# default_model = "meta/llama-3.3-70b-instruct"
+# default_model = "nvidia/nemotron-3-ultra-550b-a55b"
 
 [providers.ollama]
 enabled = false                          # enable for local models (no key)

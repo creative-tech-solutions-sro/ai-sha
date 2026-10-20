@@ -6,10 +6,10 @@ master_prompt = "SOUL.md"
 
 [model]
 provider = "nvidia_nim"
-model    = "deepseek-ai/deepseek-v3"
+model    = "nvidia/nemotron-3-ultra-550b-a55b"
 fallback = [
   "openrouter:deepseek/deepseek-chat-v3-0324:free",
-  "nvidia_nim:qwen/qwen3-235b-a22b",
+  "nvidia_nim:openai/gpt-oss-20b",
 ]
 
 [skills]
