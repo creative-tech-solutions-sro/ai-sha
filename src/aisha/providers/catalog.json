@@ -1,0 +1,185 @@
+{
+  "catalog_version": "2026-10-20",
+  "note": "Data-driven model catalog. Free models are tagged free=true. Verify live with `aisha provider test`. Sign-up URLs give free API keys.",
+  "providers": {
+    "nvidia_nim": {
+      "name": "Nvidia NIM",
+      "base_url": "https://integrate.api.nvidia.com/v1",
+      "api": "openai",
+      "api_key_env": "NVIDIA_API_KEY",
+      "key_url": "https://build.nvidia.com",
+      "free_tier": true,
+      "models": [
+        {"id": "meta/llama-3.3-70b-instruct", "name": "Llama 3.3 70B Instruct", "context": 128000, "free": true, "tools": true},
+        {"id": "meta/llama-3.1-8b-instruct", "name": "Llama 3.1 8B Instruct", "context": 128000, "free": true, "tools": true},
+        {"id": "meta/llama-3.1-405b-instruct", "name": "Llama 3.1 405B Instruct", "context": 131072, "free": true, "tools": true},
+        {"id": "deepseek-ai/deepseek-r1", "name": "DeepSeek R1", "context": 131072, "free": true, "tools": false},
+        {"id": "deepseek-ai/deepseek-v3", "name": "DeepSeek V3", "context": 131072, "free": true, "tools": true},
+        {"id": "qwen/qwen3-235b-a22b", "name": "Qwen3 235B A22B", "context": 131072, "free": true, "tools": true},
+        {"id": "nvidia/llama-3.1-nemotron-70b-instruct", "name": "Nemotron 70B Instruct", "context": 131072, "free": true, "tools": true},
+        {"id": "mistralai/mistral-large-2-instruct", "name": "Mistral Large 2", "context": 131072, "free": true, "tools": true},
+        {"id": "google/gemma-3-27b-it", "name": "Gemma 3 27B IT", "context": 131072, "free": true, "tools": true}
+      ]
+    },
+    "openrouter": {
+      "name": "OpenRouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api": "openai",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "key_url": "https://openrouter.ai/keys",
+      "free_tier": true,
+      "models": [
+        {"id": "deepseek/deepseek-chat-v3-0324:free", "name": "DeepSeek V3 0324 (free)", "context": 163840, "free": true, "tools": true},
+        {"id": "meta-llama/llama-3.3-70b-instruct:free", "name": "Llama 3.3 70B (free)", "context": 131072, "free": true, "tools": true},
+        {"id": "qwen/qwen3-235b-a22b:free", "name": "Qwen3 235B (free)", "context": 131072, "free": true, "tools": true},
+        {"id": "google/gemma-3-27b-it:free", "name": "Gemma 3 27B (free)", "context": 131072, "free": true, "tools": true},
+        {"id": "mistralai/mistral-small-3.2-24b-instruct:free", "name": "Mistral Small 3.2 24B (free)", "context": 131072, "free": true, "tools": true},
+        {"id": "moonshotai/kimi-k2:free", "name": "Kimi K2 (free)", "context": 131072, "free": true, "tools": true},
+        {"id": "z-ai/glm-4.5-air:free", "name": "GLM 4.5 Air (free)", "context": 131072, "free": true, "tools": true},
+        {"id": "x-ai/grok-4-fast:free", "name": "Grok 4 Fast (free)", "context": 131072, "free": true, "tools": true},
+        {"id": "anthropic/claude-sonnet-4.5", "name": "Claude Sonnet 4.5", "context": 200000, "free": false, "tools": true},
+        {"id": "openai/gpt-5.2", "name": "GPT-5.2", "context": 272000, "free": false, "tools": true}
+      ]
+    },
+    "groq": {
+      "name": "Groq",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api": "openai",
+      "api_key_env": "GROQ_API_KEY",
+      "key_url": "https://console.groq.com/keys",
+      "free_tier": true,
+      "models": [
+        {"id": "llama-3.3-70b-versatile", "name": "Llama 3.3 70B Versatile", "context": 131072, "free": true, "tools": true},
+        {"id": "llama-3.1-8b-instant", "name": "Llama 3.1 8B Instant", "context": 131072, "free": true, "tools": true},
+        {"id": "qwen/qwen3-32b", "name": "Qwen3 32B", "context": 131072, "free": true, "tools": true},
+        {"id": "deepseek-r1-distill-llama-70b", "name": "DeepSeek R1 Distill 70B", "context": 131072, "free": true, "tools": false},
+        {"id": "openai/gpt-oss-120b", "name": "GPT-OSS 120B", "context": 131072, "free": true, "tools": true}
+      ]
+    },
+    "cerebras": {
+      "name": "Cerebras",
+      "base_url": "https://api.cerebras.ai/v1",
+      "api": "openai",
+      "api_key_env": "CEREBRAS_API_KEY",
+      "key_url": "https://cloud.cerebras.ai/",
+      "free_tier": true,
+      "models": [
+        {"id": "llama-3.3-70b", "name": "Llama 3.3 70B", "context": 131072, "free": true, "tools": true},
+        {"id": "llama3.1-8b", "name": "Llama 3.1 8B", "context": 131072, "free": true, "tools": true},
+        {"id": "qwen-3-32b", "name": "Qwen3 32B", "context": 131072, "free": true, "tools": true}
+      ]
+    },
+    "gemini": {
+      "name": "Google Gemini",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+      "api": "openai",
+      "api_key_env": "GEMINI_API_KEY",
+      "key_url": "https://aistudio.google.com/apikey",
+      "free_tier": true,
+      "models": [
+        {"id": "gemini-2.5-flash", "name": "Gemini 2.5 Flash", "context": 1048576, "free": true, "tools": true},
+        {"id": "gemini-2.5-pro", "name": "Gemini 2.5 Pro", "context": 1048576, "free": true, "tools": true},
+        {"id": "gemini-2.0-flash", "name": "Gemini 2.0 Flash", "context": 1048576, "free": true, "tools": true}
+      ]
+    },
+    "mistral": {
+      "name": "Mistral",
+      "base_url": "https://api.mistral.ai/v1",
+      "api": "openai",
+      "api_key_env": "MISTRAL_API_KEY",
+      "key_url": "https://console.mistral.ai/api-keys",
+      "free_tier": true,
+      "models": [
+        {"id": "mistral-small-latest", "name": "Mistral Small (latest)", "context": 131072, "free": true, "tools": true},
+        {"id": "open-mistral-nemo", "name": "Mistral Nemo", "context": 131072, "free": true, "tools": true}
+      ]
+    },
+    "together": {
+      "name": "Together AI",
+      "base_url": "https://api.together.xyz/v1",
+      "api": "openai",
+      "api_key_env": "TOGETHER_API_KEY",
+      "key_url": "https://api.together.xyz/settings/api-keys",
+      "free_tier": true,
+      "models": [
+        {"id": "meta-llama/Llama-3.3-70B-Instruct-Turbo-Free", "name": "Llama 3.3 70B Turbo Free", "context": 131072, "free": true, "tools": true},
+        {"id": "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo-Free", "name": "Llama 3.1 8B Turbo Free", "context": 131072, "free": true, "tools": true}
+      ]
+    },
+    "huggingface": {
+      "name": "HuggingFace Inference",
+      "base_url": "https://router.huggingface.co/v1",
+      "api": "openai",
+      "api_key_env": "HUGGINGFACE_API_KEY",
+      "key_url": "https://huggingface.co/settings/tokens",
+      "free_tier": true,
+      "models": [
+        {"id": "meta-llama/Llama-3.3-70B-Instruct", "name": "Llama 3.3 70B (HF router)", "context": 131072, "free": true, "tools": false},
+        {"id": "deepseek-ai/DeepSeek-V3", "name": "DeepSeek V3 (HF router)", "context": 131072, "free": true, "tools": false}
+      ]
+    },
+    "ollama": {
+      "name": "Ollama (local)",
+      "base_url": "http://localhost:11434/v1",
+      "api": "openai",
+      "api_key_env": "OLLAMA_API_KEY",
+      "base_url_env": "OLLAMA_BASE_URL",
+      "key_url": null,
+      "free_tier": true,
+      "local": true,
+      "models": [
+        {"id": "llama3.1:8b", "name": "Llama 3.1 8B (local)", "context": 131072, "free": true, "tools": true},
+        {"id": "qwen3:8b", "name": "Qwen3 8B (local)", "context": 131072, "free": true, "tools": true},
+        {"id": "gemma3:12b", "name": "Gemma 3 12B (local)", "context": 131072, "free": true, "tools": true}
+      ]
+    },
+    "xai": {
+      "name": "xAI (Grok)",
+      "base_url": "https://api.x.ai/v1",
+      "api": "openai",
+      "api_key_env": "XAI_API_KEY",
+      "key_url": "https://console.x.ai",
+      "free_tier": false,
+      "models": [
+        {"id": "grok-4", "name": "Grok 4", "context": 256000, "free": false, "tools": true},
+        {"id": "grok-3-mini", "name": "Grok 3 Mini", "context": 131072, "free": false, "tools": true}
+      ]
+    },
+    "nous": {
+      "name": "Nous Portal",
+      "base_url": "https://portal.nousresearch.com/v1",
+      "api": "openai",
+      "api_key_env": "NOUS_API_KEY",
+      "key_url": "https://portal.nousresearch.com",
+      "free_tier": false,
+      "models": [
+        {"id": "hermes-4-405b", "name": "Hermes 4 405B", "context": 131072, "free": false, "tools": true},
+        {"id": "hermes-4-70b", "name": "Hermes 4 70B", "context": 131072, "free": false, "tools": true}
+      ]
+    },
+    "openai": {
+      "name": "OpenAI",
+      "base_url": "https://api.openai.com/v1",
+      "api": "openai",
+      "api_key_env": "OPENAI_API_KEY",
+      "key_url": "https://platform.openai.com/api-keys",
+      "free_tier": false,
+      "models": [
+        {"id": "gpt-5.2", "name": "GPT-5.2", "context": 272000, "free": false, "tools": true},
+        {"id": "gpt-5.2-mini", "name": "GPT-5.2 mini", "context": 272000, "free": false, "tools": true}
+      ]
+    },
+    "anthropic": {
+      "name": "Anthropic",
+      "base_url": "https://api.anthropic.com",
+      "api": "anthropic",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "key_url": "https://console.anthropic.com",
+      "free_tier": false,
+      "models": [
+        {"id": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5", "context": 200000, "free": false, "tools": true},
+        {"id": "claude-haiku-4-5", "name": "Claude Haiku 4.5", "context": 200000, "free": false, "tools": true}
+      ]
+    }
+  }
+}

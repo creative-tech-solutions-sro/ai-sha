@@ -1,0 +1,56 @@
+# AISHA project configuration.
+# Precedence: defaults < ~/.aisha/aisha.toml < ./aisha.toml < env
+
+[core]
+default_provider = "nvidia_nim"          # free API key: https://build.nvidia.com
+default_model    = "meta/llama-3.3-70b-instruct"
+max_iterations   = 40
+context_window   = 64000
+compression_threshold = 0.80
+
+[paths]
+bots    = "bots"
+skills  = "skills"
+memory_shared = "memory/shared"
+
+[approval]
+# "always" prompt for every tool · "never" run everything ·
+# "dangerous" (default) prompt only for shell/write/edit/cron
+mode = "dangerous"
+
+[router]
+code         = "opencode"
+research     = "odysseus"
+docs         = "odysseus"
+messaging    = "hermes"
+long_running = "hermes"
+default      = "native"
+
+# ── Backbones (each is optional; disabled ones are skipped) ──────────────
+[backbones.opencode]
+enabled = true
+# command = ["opencode"]                 # default: `opencode` on PATH
+[backbones.opencode.options]
+port = 4097                              # AISHA spawns `opencode serve` here
+
+[backbones.hermes]
+enabled = false                          # enable once the hermes CLI is installed
+# command = ["hermes"]
+# [backbones.hermes.options]
+# args_template = ["--prompt", "{prompt}"]
+
+[backbones.odysseus]
+enabled = false                          # enable once an Odysseus workspace runs
+# url = "http://127.0.0.1:7011"
+
+# ── Per-provider overrides (keys come from env, see .env.example) ────────
+[providers.nvidia_nim]
+enabled = true
+# default_model = "meta/llama-3.3-70b-instruct"
+
+[providers.ollama]
+enabled = false                          # enable for local models (no key)
+
+# ── Extra environment for subprocesses / providers ──────────────────────
+[env]
+# OLLAMA_BASE_URL = "http://localhost:11434/v1"

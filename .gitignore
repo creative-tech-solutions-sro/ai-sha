@@ -1,0 +1,22 @@
+# Study clones (Phase 0 audit sources, never committed)
+study/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# AISHA runtime data
+.aisha/
+*.db
+*.db-wal
+*.db-shm
+.env
+
+# Editors
+.vscode/
+.idea/

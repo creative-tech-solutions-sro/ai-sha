@@ -1,0 +1,29 @@
+[bot]
+name        = "coordinator"
+display     = "Coordinator"
+description = "Orchestrates work: triages requests, delegates to specialist bots, reports back."
+master_prompt = "SOUL.md"
+
+[model]
+provider = "nvidia_nim"
+model    = "meta/llama-3.3-70b-instruct"
+fallback = [
+  "openrouter:deepseek/deepseek-chat-v3-0324:free",
+  "groq:llama-3.3-70b-versatile",
+]
+
+[skills]
+global = ["web-research"]
+
+[tools]
+# Coordinator may not touch the shell directly — it delegates coding/shell work.
+deny = ["shell", "write_file", "edit_file"]
+
+[memory]
+scope = "bot"
+
+[messaging]
+allow_from       = []            # empty = anyone may message/delegate to it
+allow_delegation = true
+max_hops         = 4
+max_parallel     = 3

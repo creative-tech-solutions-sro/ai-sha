@@ -1,0 +1,234 @@
+"""AISHA configuration.
+
+Precedence (low → high):
+  1. built-in defaults
+  2. user config     ~/.aisha/aisha.toml      (or $AISHA_HOME/aisha.toml)
+  3. project config  ./aisha.toml
+  4. environment     AISHA_* variables and provider API keys (via catalog)
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ProviderConfig:
+    """Per-provider overrides (usually just whether it's enabled)."""
+
+    id: str
+    enabled: bool = True
+    base_url: str | None = None
+    api_key: str | None = None  # prefer api_key_env in catalog.json
+    default_model: str | None = None
+
+
+@dataclass
+class BackboneConfig:
+    id: str
+    enabled: bool = True
+    command: list[str] = field(default_factory=list)
+    url: str | None = None
+    options: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ApprovalConfig:
+    """Tool approval policy: 'always' | 'never' | 'dangerous'."""
+
+    mode: str = "dangerous"
+
+
+@dataclass
+class AishaConfig:
+    root: Path                       # project root (where aisha.toml lives)
+    home: Path                       # ~/.aisha — global data/config
+    data_dir: Path                   # sqlite + runtime data
+
+    # core
+    default_provider: str = "nvidia_nim"
+    default_model: str = "meta/llama-3.3-70b-instruct"
+    max_iterations: int = 40
+    context_window: int = 64_000
+    compression_threshold: float = 0.80
+
+    # paths
+    bots_dir: Path = Path("bots")
+    skills_dir: Path = Path("skills")
+    memory_shared_dir: Path = Path("memory/shared")
+
+    # behavior
+    approval: ApprovalConfig = field(default_factory=ApprovalConfig)
+    providers: dict[str, ProviderConfig] = field(default_factory=dict)
+    backbones: dict[str, BackboneConfig] = field(default_factory=dict)
+    router: dict[str, str] = field(default_factory=dict)  # task-type -> backbone
+    env: dict[str, str] = field(default_factory=dict)     # extra env to set
+
+    # ------------------------------------------------------------------
+    def resolve(self, p: Path) -> Path:
+        return p if p.is_absolute() else (self.root / p)
+
+    def ensure_dirs(self) -> None:
+        for p in (self.data_dir, self.home, self.resolve(self.bots_dir),
+                  self.resolve(self.skills_dir), self.resolve(self.memory_shared_dir)):
+            p.mkdir(parents=True, exist_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Loading
+# ---------------------------------------------------------------------------
+
+_DEFAULTS: dict[str, Any] = {
+    "core": {
+        "default_provider": "nvidia_nim",
+        "default_model": "meta/llama-3.3-70b-instruct",
+        "max_iterations": 40,
+        "context_window": 64_000,
+        "compression_threshold": 0.80,
+    },
+    "paths": {
+        "bots": "bots",
+        "skills": "skills",
+        "memory_shared": "memory/shared",
+    },
+    "approval": {"mode": "dangerous"},
+    "router": {
+        "code": "opencode",
+        "research": "odysseus",
+        "docs": "odysseus",
+        "messaging": "hermes",
+        "long_running": "hermes",
+        "default": "native",
+    },
+    "backbones": {},
+    "providers": {},
+}
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _read_toml(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    with path.open("rb") as fh:
+        return tomllib.load(fh)
+
+
+def aisha_home() -> Path:
+    env = os.environ.get("AISHA_HOME")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".aisha"
+
+
+def find_project_root(start: Path | None = None) -> Path:
+    """Walk upward looking for aisha.toml; fall back to cwd."""
+    cur = (start or Path.cwd()).resolve()
+    for candidate in [cur, *cur.parents]:
+        if (candidate / "aisha.toml").is_file():
+            return candidate
+    return cur
+
+
+def load_dotenv(path: Path) -> dict[str, str]:
+    """Minimal .env reader: KEY=VALUE lines, # comments, optional quotes."""
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return values
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        if key:
+            values[key] = val
+    return values
+
+
+def load_config(root: Path | None = None) -> AishaConfig:
+    root = (root or find_project_root()).resolve()
+    home = aisha_home()
+
+    data = _deep_merge({}, _DEFAULTS)
+    data = _deep_merge(data, _read_toml(home / "aisha.toml"))
+    data = _deep_merge(data, _read_toml(root / "aisha.toml"))
+
+    core = data.get("core", {})
+    paths = data.get("paths", {})
+    approval = data.get("approval", {})
+
+    providers = {
+        pid: ProviderConfig(
+            id=pid,
+            enabled=bool(pcfg.get("enabled", True)),
+            base_url=pcfg.get("base_url"),
+            api_key=pcfg.get("api_key"),
+            default_model=pcfg.get("default_model"),
+        )
+        for pid, pcfg in (data.get("providers") or {}).items()
+        if isinstance(pcfg, dict)
+    }
+    backbones = {
+        bid: BackboneConfig(
+            id=bid,
+            enabled=bool(bcfg.get("enabled", True)),
+            command=list(bcfg.get("command", [])),
+            url=bcfg.get("url"),
+            options=dict(bcfg.get("options", {})),
+        )
+        for bid, bcfg in (data.get("backbones") or {}).items()
+        if isinstance(bcfg, dict)
+    }
+
+    data_dir = Path(data.get("data_dir", str(home / "data"))).expanduser()
+
+    cfg = AishaConfig(
+        root=root,
+        home=home,
+        data_dir=data_dir,
+        default_provider=str(core.get("default_provider", "nvidia_nim")),
+        default_model=str(core.get("default_model", "")),
+        max_iterations=int(core.get("max_iterations", 40)),
+        context_window=int(core.get("context_window", 64_000)),
+        compression_threshold=float(core.get("compression_threshold", 0.80)),
+        bots_dir=Path(paths.get("bots", "bots")),
+        skills_dir=Path(paths.get("skills", "skills")),
+        memory_shared_dir=Path(paths.get("memory_shared", "memory/shared")),
+        approval=ApprovalConfig(mode=str(approval.get("mode", "dangerous"))),
+        providers=providers,
+        backbones=backbones,
+        router={str(k): str(v) for k, v in (data.get("router") or {}).items()},
+        env={str(k): str(v) for k, v in (data.get("env") or {}).items()},
+    )
+    # provider keys/secrets: ~/.aisha/.env then <root>/.env (real env wins)
+    for env_file in (home / ".env", root / ".env"):
+        for k, v in load_dotenv(env_file).items():
+            os.environ.setdefault(k, v)
+    # apply extra env from config (e.g. OLLAMA_BASE_URL)
+    for k, v in cfg.env.items():
+        os.environ.setdefault(k, v)
+    return cfg
