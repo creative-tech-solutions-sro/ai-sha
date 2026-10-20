@@ -120,6 +120,17 @@ class App:
             extra={"thread_id": thread},
         )
 
+    # -- system prompt (shared by CLI chat and the desktop client) -----
+    def system_prompt(self) -> str:
+        from .core.prompt import PromptContext
+        ctx = PromptContext(
+            master_prompt=DEFAULT_IDENTITY,
+            skill_index=self.skills.index(),
+            context_text=load_context_file(self.config.root),
+            memory_text=self.memory.shared_text(),
+        )
+        return self.prompt_builder.build(ctx)
+
     # -- approval -------------------------------------------------------
     async def _approve(self, tool: str, args: dict[str, Any]) -> bool:
         if self.yes or tool in self._session_allow:
@@ -282,14 +293,7 @@ async def _chat_async(app: App, args) -> int:
 
 
 def _main_system(app: App) -> str:
-    from .core.prompt import PromptContext
-    ctx = PromptContext(
-        master_prompt=DEFAULT_IDENTITY,
-        skill_index=app.skills.index(),
-        context_text=load_context_file(app.config.root),
-        memory_text=app.memory.shared_text(),
-    )
-    return app.prompt_builder.build(ctx)
+    return app.system_prompt()
 
 
 def cmd_ask(app: App, args) -> int:
@@ -732,6 +736,43 @@ def cmd_doctor(app: App, args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# desktop client (serve / desktop)
+# ---------------------------------------------------------------------------
+
+
+def cmd_serve(app: App, args) -> int:
+    """Run the AISHA desktop client: local API + animated web UI."""
+    from .webui import WebUIServer, open_window
+
+    server = WebUIServer(app, host=args.host, port=args.port)
+    url = server.start()
+    desktop = bool(getattr(args, "desktop", False))
+    mode = "desktop window" if desktop else "browser"
+    console.print(Panel.fit(
+        f"[bold]AISHA desktop client[/] v{__version__}\n"
+        f"[bright_cyan]{url}[/]\n"
+        f"mode: {mode}\n"
+        f"root: {app.config.root}\n"
+        f"default model: [cyan]{app.config.default_provider}:"
+        f"{app.config.default_model}[/]",
+        title="serve", border_style="blue"))
+    if not args.no_open:
+        if open_window(url, app_mode=desktop):
+            console.print(f"[green]✓[/] window opened ({mode})")
+        else:
+            console.print(f"[yellow]![/] open {url} manually")
+    console.print("[dim]press ctrl-c to stop[/]")
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        console.print("\n[dim]server stopped[/]")
+    finally:
+        server.stop()
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # parser
 # ---------------------------------------------------------------------------
 
@@ -846,6 +887,20 @@ def build_parser() -> argparse.ArgumentParser:
     doc = sub.add_parser("doctor", help="diagnose the installation")
     doc.set_defaults(func=cmd_doctor)
 
+    sv = sub.add_parser("serve", help="run the desktop client (web UI + API)")
+    sv.add_argument("--port", type=int, default=8756)
+    sv.add_argument("--host", default="127.0.0.1",
+                    help="loopback only by default (no auth on the API)")
+    sv.add_argument("--no-open", action="store_true",
+                    help="don't auto-open the browser")
+    sv.set_defaults(func=cmd_serve, desktop=False)
+
+    dk = sub.add_parser("desktop", help="open the client in a desktop app window")
+    dk.add_argument("--port", type=int, default=8756)
+    dk.add_argument("--host", default="127.0.0.1")
+    dk.add_argument("--no-open", action="store_true")
+    dk.set_defaults(func=cmd_serve, desktop=True)
+
     ch = sub.add_parser("chat-alias", help=argparse.SUPPRESS)
     ch.set_defaults(func=cmd_chat)
     return p
@@ -856,8 +911,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     # bare `aisha` or `aisha <prompt>` → chat/ask convenience
     known = {"chat", "ask", "provider", "model", "skill", "bot", "cron",
-             "tasks", "backbones", "memory", "search", "doctor", "-h", "--help",
-             "--version"}
+             "tasks", "backbones", "memory", "search", "doctor", "serve",
+             "desktop", "-h", "--help", "--version"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         if argv and argv[0] not in known:
             args = parser.parse_args(["ask", *argv])
