@@ -62,6 +62,13 @@ class TextDelta:
 
 
 @dataclass
+class ThinkingEvent:
+    """Model's internal reasoning / chain-of-thought, shown in chat."""
+    text: str
+    done: bool = False
+
+
+@dataclass
 class ToolCallStarted:
     """Model began a tool call (arguments already assembled)."""
     id: str
@@ -136,6 +143,7 @@ class BotMessage:
 
 Event = Union[
     TextDelta,
+    ThinkingEvent,
     ToolCallStarted,
     ToolCallFinished,
     ModelComplete,

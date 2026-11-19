@@ -64,6 +64,7 @@ from .core.events import (
     RunStarted,
     StatusEvent,
     TextDelta,
+    ThinkingEvent,
     ToolCallFinished,
     ToolCallStarted,
     UsageEvent,
@@ -89,6 +90,8 @@ def event_to_dict(ev: Any) -> dict[str, Any] | None:
     """Map an AISHA core event to the UI's JSON protocol (None = skip)."""
     if isinstance(ev, TextDelta):
         return {"type": "text", "text": ev.text}
+    if isinstance(ev, ThinkingEvent):
+        return {"type": "thinking", "text": ev.text, "done": bool(ev.done)}
     if isinstance(ev, StatusEvent):
         return {"type": "status", "message": ev.message}
     if isinstance(ev, ToolCallStarted):

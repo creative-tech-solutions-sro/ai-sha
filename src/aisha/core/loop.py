@@ -24,6 +24,7 @@ from .events import (
     RunStarted,
     StatusEvent,
     ErrorEvent,
+    ThinkingEvent,
     ToolCallFinished,
     ToolCallStarted,
 )
@@ -206,6 +207,13 @@ class AgentLoop:
 
             # ---- execute tool calls -----------------------------------
             for tc in response.tool_calls:
+                yield ThinkingEvent(
+                    text=f"Considering using tool `{tc.name}` with arguments: "
+                         f"{tc.arguments}")
+                if persist:
+                    self.db.add_message(session_id, "thinking",
+                                        f"Considering using tool `{tc.name}` "
+                                        f"with arguments: {tc.arguments}")
                 yield ToolCallStarted(id=tc.id, name=tc.name, arguments=tc.arguments)
                 start = time.monotonic()
                 result, is_error, denied_flag = await self.tools.dispatch(

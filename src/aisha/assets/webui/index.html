@@ -186,6 +186,19 @@ button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit
 .tool.open pre{display:block}
 .tool-col{display:flex;flex-direction:column;gap:4px;max-width:86%}
 
+/* Thinking blocks */
+.think-block{margin:8px 0;border:1px solid var(--stroke);border-radius:10px;
+  background:rgba(255,255,255,.03);overflow:hidden}
+.think-header{display:flex;align-items:center;gap:8px;padding:8px 12px;
+  background:rgba(109,94,252,.1);cursor:pointer;user-select:none}
+.think-header:hover{background:rgba(109,94,252,.18)}
+.think-arrow{font-size:10px;transition:transform .2s}
+.think-arrow.open{transform:rotate(90deg)}
+.think-title{font-size:12px;font-weight:700;color:var(--acc1);flex:1}
+.think-body{padding:0 12px 10px;font-size:13px;color:var(--muted);
+  white-space:pre-wrap;line-height:1.5;max-height:300px;overflow:auto}
+.think-body.closed{display:none}
+
 .dots{display:inline-flex;gap:4px;align-items:center;padding:4px 2px}
 .dots i{width:6px;height:6px;border-radius:50%;background:var(--acc2);animation:bounce 1.2s infinite}
 .dots i:nth-child(2){animation-delay:.15s;background:var(--acc1)}
@@ -755,7 +768,9 @@ async function openSession(id){
     const {messages} = await api("/api/session/"+encodeURIComponent(id)+"/history");
     inner.innerHTML = "";
     for(const m of messages){
-      if(m.role==="user"||m.role==="assistant"){
+      if(m.role==="thinking" && m.content){
+        addThinkMsg(inner, m.content);
+      } else if(m.role==="user"||m.role==="assistant"){
         addMsg(inner, m.role, m.content, m.name||"AISHA");
       }
     }
@@ -841,6 +856,14 @@ const stream = $("stream"), inner = $("streamInner");
 const gradFor = s => GRADS[[...String(s||"ai")].reduce((a,c)=>a+c.charCodeAt(0),0) % GRADS.length];
 const mentionify = t => esc(t).replace(/@([A-Za-z0-9_-]+)/g, '<span class="mention">@$1</span>');
 function scrollBottom(el){ const s = el.closest(".stream") || el; s.scrollTop = s.scrollHeight; }
+function toggleThink(el){
+  const arrow = el.querySelector(".think-arrow");
+  const body = el.parentElement.querySelector(".think-body");
+  const open = !body.classList.contains("closed");
+  body.classList.toggle("closed");
+  arrow.classList.toggle("open");
+  arrow.textContent = open ? "▸" : "▾";
+}
 
 function addMsg(container, role, text="", sender){
   const m = document.createElement("div");
@@ -850,6 +873,22 @@ function addMsg(container, role, text="", sender){
   m.innerHTML = `<div class="av" ${avStyle}>${esc(av)}</div>
     <div><div class="bubble"></div><div class="meta"></div></div>`;
   m.querySelector(".bubble").textContent = text;
+  container.appendChild(m);
+  scrollBottom(container);
+  return m;
+}
+
+function addThinkMsg(container, text){
+  const m = document.createElement("div");
+  m.className = "msg thinking";
+  m.innerHTML = `<div class="av" style="background:rgba(109,94,252,.2)">💭</div>
+    <div class="think-block">
+      <div class="think-header" onclick="toggleThink(this)">
+        <span class="think-arrow">▸</span>
+        <span class="think-title">Thinking</span>
+      </div>
+      <div class="think-body closed">${esc(text)}</div>
+    </div>`;
   container.appendChild(m);
   scrollBottom(container);
   return m;
@@ -926,8 +965,11 @@ async function loadHistory(bot){
   try{
     const {messages} = await api("/api/history?bot="+encodeURIComponent(bot));
     for(const m of messages.slice(-30)){
-      if((m.role==="user"||m.role==="assistant") && m.content)
+      if(m.role==="thinking" && m.content){
+        addThinkMsg(inner, m.content);
+      } else if((m.role==="user"||m.role==="assistant") && m.content){
         addMsg(inner, m.role, m.content, bot);
+      }
     }
   }catch(e){ /* fresh session */ }
 }
@@ -960,6 +1002,23 @@ async function send(){
         bubble.classList.add("caret");
         scrollBottom(inner);
         break;
+      case "thinking": {
+        let tb = bubble.querySelector(".think-block");
+        if(!tb){
+          tb = document.createElement("div");
+          tb.className = "think-block";
+          tb.innerHTML = `<div class="think-header" onclick="toggleThink(this)">
+            <span class="think-arrow">▸</span>
+            <span class="think-title">Thinking</span>
+          </div><div class="think-body closed"></div>`;
+          bubble.insertBefore(tb, bubble.firstChild);
+        }
+        const body = tb.querySelector(".think-body");
+        body.textContent = (body.textContent ? body.textContent + "\n" : "") + ev.text;
+        if(ev.done) body.classList.remove("closed");
+        scrollBottom(inner);
+        break;
+      }
       case "tool_start": addToolChip(inner, ev.name, ev.id); break;
       case "tool_end": finishChip(ev); break;
       case "usage": $("busyHint").textContent = `tokens ↑${ev.in} ↓${ev.out}`; break;
