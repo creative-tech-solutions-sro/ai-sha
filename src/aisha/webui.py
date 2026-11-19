@@ -787,6 +787,69 @@ class WebUIServer:
             raise ValueError(str(exc)) from exc
         return {"restored": restored, "id": cp_id or "latest"}
 
+    # -- edge tts (local voice response) ---------------------------------
+    def ep_tts_voices(self) -> dict[str, Any]:
+        import edge_tts
+        voices = asyncio.run(edge_tts.list_voices())
+        out = []
+        for v in voices:
+            out.append({
+                "short_name": v.get("ShortName"),
+                "name": v.get("FriendlyName"),
+                "locale": v.get("Locale"),
+                "gender": v.get("Gender"),
+                "language": (v.get("Locale") or "").split("-")[0],
+            })
+        # group by language for the dropdown
+        by_lang: dict[str, list[dict]] = {}
+        for v in out:
+            by_lang.setdefault(v["language"], []).append(v)
+        return {"voices": out, "by_lang": by_lang}
+
+    def ep_tts_speak(self, body: dict[str, Any]) -> dict[str, Any]:
+        import edge_tts
+        import base64
+
+        text = str(body.get("text") or "").strip()
+        voice = str(body.get("voice") or "en-US-AriaNeural")
+        if not text:
+            raise ValueError("text is required")
+        if len(text) > 4000:
+            text = text[:4000] + "…"
+
+        async def _synth() -> bytes:
+            communicate = edge_tts.Communicate(text, voice)
+            chunks = []
+            async for chunk in communicate.stream():
+                if chunk["type"] == "audio":
+                    chunks.append(chunk["data"])
+            return b"".join(chunks)
+
+        audio = asyncio.run(_synth())
+        return {
+            "ok": True,
+            "audio": "data:audio/mpeg;base64," + base64.b64encode(audio).decode("ascii"),
+            "voice": voice,
+            "bytes": len(audio),
+        }
+
+    def ep_changelog(self) -> dict[str, Any]:
+        return {"changelog": [
+            {"version": "0.1.0", "date": "2026-11-20",
+             "notes": "Multi-device LAN pairing auth · @file/@image refs · checkpoints/rollback · event hooks · model failover\n"
+                      "+ Phase 1-5: workspace context, cost-aware routing, sandboxed execution, fail-closed gates, memory, skill distillation\n"
+                      "+ Phase 6: harness abstraction layer + ensemble orchestration\n"
+                      "+ Phase 7: live preview, visual feedback, inspector, dual-mode browser, task DAG/time-travel"},
+            {"version": "0.0.9", "date": "2026-11-18",
+             "notes": "Hermes feature port: checkpoints, @file refs, event hooks, voice presets, failover providers"},
+            {"version": "0.0.8", "date": "2026-11-16",
+             "notes": "Multi-device server: LAN bind + one-link device pairing (aisha pair)"},
+            {"version": "0.0.7", "date": "2026-11-14",
+             "notes": "Desktop client: animated SPA, SSE chat, provider key UI, bot builder, groups"},
+            {"version": "0.0.6", "date": "2026-11-12",
+             "notes": "MVP: core agent loop, free NIM providers, bots, skills, cron, backbones"},
+        ]}
+
     # -- live preview (Phase 7) -----------------------------------------
     def ep_preview_start(self, body: dict[str, Any]) -> dict[str, Any]:
         cmd = body.get("server_cmd")
@@ -1079,6 +1142,10 @@ def _make_handler(uiserver: WebUIServer):
                         {"run_id": run_id}))
                 if url.path == "/api/browser/sessions":
                     return self._json(uiserver.ep_browser_sessions())
+                if url.path == "/api/tts/voices":
+                    return self._json(uiserver.ep_tts_voices())
+                if url.path == "/api/changelog":
+                    return self._json(uiserver.ep_changelog())
                 self._json({"error": "not found"}, 404)
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
@@ -1169,6 +1236,8 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json(uiserver.ep_browser_resume(body))
                 if path == "/api/browser/inspect":
                     return self._json(uiserver.ep_browser_inspect(body))
+                if path == "/api/tts/speak":
+                    return self._json(uiserver.ep_tts_speak(body))
                 self._json({"error": "not found"}, 404)
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
