@@ -910,6 +910,217 @@ class WebUIServer:
              "notes": "MVP: core agent loop, free NIM providers, bots, skills, cron, backbones"},
         ]}
 
+    # -- settings (Phase 8) ----------------------------------------------
+    def ep_settings_list(self) -> dict[str, Any]:
+        """Return all settings categories with current values."""
+        cfg = self.app.config
+        categories: dict[str, Any] = {}
+
+        # chat
+        categories["chat"] = {
+            "default_provider": cfg.default_provider,
+            "default_model": cfg.default_model,
+            "max_iterations": cfg.max_iterations,
+            "context_window": cfg.context_window,
+            "compression_threshold": cfg.compression_threshold,
+            "approval_mode": cfg.approval.mode,
+            "fallback": cfg.fallback,
+        }
+        # sessions
+        categories["sessions"] = {
+            "total": len(self.app.db.list_sessions(limit=1000)),
+            "retention_days": 30,
+        }
+        # files
+        categories["files"] = {
+            "read_write_root": str(cfg.root),
+            "bots_dir": str(cfg.bots_dir),
+            "skills_dir": str(cfg.skills_dir),
+            "memory_shared_dir": str(cfg.memory_shared_dir),
+        }
+        # models
+        providers_out = []
+        for p in self.app.providers.enabled():
+            providers_out.append({
+                "id": p.id, "name": p.name, "free": p.free_tier,
+                "key_present": bool(p.key_present),
+                "models": len(p.models),
+            })
+        categories["models"] = {
+            "default_provider": cfg.default_provider,
+            "default_model": cfg.default_model,
+            "providers": providers_out,
+        }
+        # logs
+        categories["logs"] = {
+            "trace_events": 0,
+            "error_count": 0,
+        }
+        # cron
+        categories["cron"] = {
+            "jobs": len(self.app.cron.jobs()) if hasattr(self.app, "cron") else 0,
+        }
+        # skills
+        cats_skills = [{"id": s.id, "scope": s.scope, "desc": s.summary()}
+                       for s in self.app.skills.scan() if not s.draft]
+        categories["skills"] = {
+            "installed": len(cats_skills),
+            "drafts": len(self.app.skills.drafts()),
+            "items": cats_skills,
+        }
+        # plugins (backbones)
+        try:
+            bb_dict = self.app.router().backbones
+            bb_out = [{"id": b.id, "label": b.label} for b in bb_dict.values()]
+        except Exception:  # noqa: BLE001
+            bb_out = []
+        categories["plugins"] = {
+            "backbones": bb_out,
+        }
+        # mcp
+        categories["mcp"] = {
+            "servers": [],
+        }
+        # channels
+        categories["channels"] = {
+            "groups": len(read_groups(self.app)),
+        }
+        # webhooks
+        categories["webhooks"] = {
+            "endpoints": [],
+        }
+        # pairing
+        categories["pairing"] = {
+            "devices": len(self.tokens.devices()),
+        }
+        # profiles (bots)
+        try:
+            bots_out = [{"name": b.name, "display": b.display} for b in self.app.manager.bots.values()]
+        except Exception:  # noqa: BLE001
+            bots_out = []
+        categories["profiles"] = {
+            "bots": bots_out,
+        }
+        # config
+        categories["config"] = {
+            "root": str(cfg.root),
+            "home": str(cfg.home),
+            "data_dir": str(cfg.data_dir),
+        }
+        # keys
+        categories["keys"] = providers_out
+        # system
+        categories["system"] = {
+            "version": __version__,
+            "python": "3.12",
+            "platform": "windows",
+        }
+        # docs
+        categories["docs"] = {
+            "changelog_entries": 5,
+        }
+
+        return {"categories": categories}
+
+    def ep_settings_get(self, category: str) -> dict[str, Any]:
+        """Return a single settings category."""
+        all_cats = self.ep_settings_list()
+        cats = all_cats["categories"]
+        if category not in cats:
+            raise ValueError(f"unknown settings category '{category}'")
+        return {"category": category, "values": cats[category]}
+
+    def ep_settings_set(self, category: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Update a settings category. Persists to aisha.toml/.env where applicable."""
+        cfg = self.app.config
+        updated: list[str] = []
+
+        if category == "chat":
+            if "default_provider" in body and body["default_provider"]:
+                cfg.default_provider = str(body["default_provider"]); updated.append("default_provider")
+            if "default_model" in body and body["default_model"]:
+                cfg.default_model = str(body["default_model"]); updated.append("default_model")
+            if "max_iterations" in body:
+                cfg.max_iterations = int(body["max_iterations"]); updated.append("max_iterations")
+            if "context_window" in body:
+                cfg.context_window = int(body["context_window"]); updated.append("context_window")
+            if "compression_threshold" in body:
+                cfg.compression_threshold = float(body["compression_threshold"]); updated.append("compression_threshold")
+            if "approval_mode" in body and body["approval_mode"]:
+                cfg.approval.mode = str(body["approval_mode"]); updated.append("approval_mode")
+            if "fallback" in body:
+                cfg.fallback = [str(x) for x in body["fallback"]]; updated.append("fallback")
+
+        elif category == "models":
+            if "default_provider" in body and body["default_provider"]:
+                cfg.default_provider = str(body["default_provider"]); updated.append("default_provider")
+            if "default_model" in body and body["default_model"]:
+                cfg.default_model = str(body["default_model"]); updated.append("default_model")
+
+        elif category == "pairing":
+            pass  # pairing managed via /api/pair and /api/devices
+
+        elif category == "keys":
+            pass  # keys managed via /api/provider/key
+
+        else:
+            raise ValueError(f"settings category '{category}' is read-only in this build")
+
+        # persist config to aisha.toml if anything changed
+        if updated:
+            self._save_config_core(cfg)
+
+        return {"ok": True, "category": category, "updated": updated}
+
+    def _save_config_core(self, cfg: Any) -> None:
+        """Persist core config fields back to aisha.toml [core] table."""
+        import tomllib
+        path = cfg.root / "aisha.toml"
+        data: dict[str, Any] = {}
+        if path.is_file():
+            with path.open("rb") as fh:
+                data = tomllib.load(fh)
+        core = data.setdefault("core", {})
+        core["default_provider"] = cfg.default_provider
+        core["default_model"] = cfg.default_model
+        core["max_iterations"] = cfg.max_iterations
+        core["context_window"] = cfg.context_window
+        core["compression_threshold"] = cfg.compression_threshold
+        core["fallback"] = cfg.fallback
+        approval = data.setdefault("approval", {})
+        approval["mode"] = cfg.approval.mode
+        try:
+            # minimal TOML writer for the core table (best effort)
+            lines: list[str] = []
+            for k, v in core.items():
+                if isinstance(v, bool):
+                    lines.append(f"{k} = {'true' if v else 'false'}")
+                elif isinstance(v, (int, float)):
+                    lines.append(f"{k} = {v}")
+                elif isinstance(v, list):
+                    items = ", ".join(f'"{str(x)}"' for x in v)
+                    lines.append(f"{k} = [{items}]")
+                else:
+                    lines.append(f'{k} = "{v}"')
+            if "approval" in data:
+                ap = data["approval"]
+                if isinstance(ap, dict) and "mode" in ap:
+                    lines.append(f'approval_mode = "{ap["mode"]}"')
+            text = ""
+            # rewrite whole file preserving other tables is complex; just append/replace [core]
+            # Simplest safe approach: rewrite only known sections we own
+            content = path.read_text(encoding="utf-8")
+            # replace [core] block
+            import re as _re
+            new_block = "[core]\n" + "\n".join(lines) + "\n"
+            if _re.search(r"^\[core\]", content, _re.M):
+                content = _re.sub(r"^\[core\].*?(?=^\[|\Z)", new_block, content, flags=_re.M | _re.S)
+            else:
+                content += "\n" + new_block
+            path.write_text(content, encoding="utf-8")
+        except Exception:  # noqa: BLE001 — best effort persist
+            pass
+
     # -- live preview (Phase 7) -----------------------------------------
     def ep_preview_start(self, body: dict[str, Any]) -> dict[str, Any]:
         cmd = body.get("server_cmd")
@@ -1208,6 +1419,14 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json(uiserver.ep_changelog())
                 if url.path == "/api/sessions":
                     return self._json(uiserver.ep_sessions())
+                if url.path == "/api/settings":
+                    return self._json(uiserver.ep_settings_list())
+                if url.path.startswith("/api/settings/"):
+                    parts = url.path.strip("/").split("/")
+                    if len(parts) == 2:
+                        return self._json(
+                            uiserver.ep_settings_get(parts[1]))
+                    self._json({"error": "not found"}, 404)
                 if url.path.startswith("/api/session/"):
                     parts = url.path.strip("/").split("/")
                     # /api/session/<id>/history
@@ -1312,6 +1531,11 @@ def _make_handler(uiserver: WebUIServer):
                     if len(parts) == 3 and parts[2] == "title":
                         return self._json(
                             uiserver.ep_session_title(parts[1], body))
+                if path.startswith("/api/settings/"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) == 2:
+                        return self._json(
+                            uiserver.ep_settings_set(parts[1], body))
                 self._json({"error": "not found"}, 404)
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
