@@ -69,6 +69,11 @@ from .core.events import (
     UsageEvent,
 )
 from .tools.registry import ToolContext
+from .core.ui import (DevPreviewManager, spin_up_dev_preview,
+                      capture_visual_feedback, inject_visual_inspector_context,
+                      render_task_dag_and_replay, get_dag,
+                      get_preview_manager)
+from .core.browser import attach_browser_engine, get_browser_engine
 
 ASSETS = Path(__file__).parent / "assets" / "webui"
 DEFAULT_PORT = 8756
@@ -782,6 +787,132 @@ class WebUIServer:
             raise ValueError(str(exc)) from exc
         return {"restored": restored, "id": cp_id or "latest"}
 
+    # -- live preview (Phase 7) -----------------------------------------
+    def ep_preview_start(self, body: dict[str, Any]) -> dict[str, Any]:
+        cmd = body.get("server_cmd")
+        port = body.get("port")
+        auto_detect = bool(body.get("auto_detect", True))
+        root = body.get("root")
+        name = body.get("name")
+        preview = spin_up_dev_preview(server_cmd=cmd, port=port,
+                                      auto_detect=auto_detect,
+                                      root=root, name=name)
+        return preview.to_dict()
+
+    def ep_preview_list(self) -> dict[str, Any]:
+        return {"previews": get_preview_manager().list_previews()}
+
+    def ep_preview_stop(self, preview_id: str) -> dict[str, Any]:
+        ok = get_preview_manager().stop_preview(preview_id)
+        return {"ok": ok}
+
+    # -- visual feedback (Phase 7) --------------------------------------
+    def ep_visual_capture(self, body: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(body.get("run_id") or "")
+        url = str(body.get("url") or "")
+        viewport = body.get("viewport")
+        diff_target = body.get("diff_target")
+        out_dir = body.get("out_dir")
+        fb = capture_visual_feedback(run_id, url,
+                                     viewport_options=viewport,
+                                     diff_target=diff_target,
+                                     out_dir=out_dir)
+        return fb.to_dict()
+
+    # -- inspector context (Phase 7) ------------------------------------
+    def ep_inspector(self, body: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(body.get("run_id") or "")
+        url = str(body.get("url") or "")
+        selector = str(body.get("selector") or "")
+        out_dir = body.get("out_dir")
+        ctx = inject_visual_inspector_context(run_id, url, selector,
+                                              out_dir=out_dir)
+        return ctx.to_dict()
+
+    # -- task DAG / time travel (Phase 7) -------------------------------
+    def ep_dag_render(self, body: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(body.get("run_id") or "")
+        interject = body.get("interject_node")
+        new_prompt = body.get("new_prompt")
+        return render_task_dag_and_replay(run_id, interject_node=interject,
+                                          new_prompt=new_prompt)
+
+    def ep_dag_node_status(self, body: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(body.get("run_id") or "")
+        node_id = str(body.get("node_id") or "")
+        status = str(body.get("status") or "running")
+        result = body.get("result")
+        error = body.get("error")
+        dag = get_dag(run_id)
+        dag.set_status(node_id, status, result=result, error=error)
+        node = dag.get_node(node_id)
+        return {"ok": node is not None,
+                "node": {
+                    "id": node.id, "name": node.name, "status": node.status,
+                    "parent_id": node.parent_id,
+                } if node else None}
+
+    def ep_dag_node_add(self, body: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(body.get("run_id") or "")
+        name = str(body.get("name") or "node")
+        parent_id = body.get("parent_id")
+        metadata = body.get("metadata")
+        dag = get_dag(run_id)
+        node = dag.add_node(name, parent_id=parent_id, metadata=metadata)
+        return {"id": node.id, "name": node.name, "status": node.status,
+                "parent_id": node.parent_id}
+
+    # -- dual-mode browser engine (Phase 7) -----------------------------
+    def ep_browser_attach(self, body: dict[str, Any]) -> dict[str, Any]:
+        mode = str(body.get("mode") or "sandbox")
+        allowlist = tuple(body.get("allowlist") or [])
+        cdp = body.get("cdp_endpoint")
+        udd = body.get("user_data_dir")
+        session = attach_browser_engine(mode=mode, allowlist=allowlist,
+                                        cdp_endpoint=cdp,
+                                        user_data_dir=udd)
+        return session.to_dict()
+
+    def ep_browser_navigate(self, body: dict[str, Any]) -> dict[str, Any]:
+        engine = get_browser_engine()
+        sid = str(body.get("session_id") or "")
+        url = str(body.get("url") or "")
+        insp = engine.navigate(sid, url)
+        return {
+            "session_id": sid, "url": insp.url, "title": insp.title,
+            "dom_snapshot": insp.dom_snapshot[:5000] if insp.dom_snapshot else "",
+            "console_errors": insp.console_errors,
+            "network": insp.network,
+            "captcha_detected": insp.captcha_detected,
+            "twofa_detected": insp.twofa_detected,
+            "paused": engine.sessions[sid].paused if sid in engine.sessions else False,
+        }
+
+    def ep_browser_resume(self, body: dict[str, Any]) -> dict[str, Any]:
+        engine = get_browser_engine()
+        sid = str(body.get("session_id") or "")
+        ok = engine.resume(sid)
+        return {"ok": ok}
+
+    def ep_browser_inspect(self, body: dict[str, Any]) -> dict[str, Any]:
+        engine = get_browser_engine()
+        sid = str(body.get("session_id") or "")
+        selector = str(body.get("selector") or "")
+        return engine.inspect_element(sid, selector)
+
+    def ep_browser_sessions(self) -> dict[str, Any]:
+        return {"sessions": get_browser_engine().list_sessions()}
+
+    def ep_browser_close(self, session_id: str) -> dict[str, Any]:
+        ok = get_browser_engine().close_session(session_id)
+        return {"ok": ok}
+
+    @staticmethod
+    def _preview_manager():
+        return get_preview_manager()
+
+
+
     @staticmethod
     def _pair_page(token: str, message: str = "") -> str:
         """HTML handoff page: stores the token client-side, then redirects."""
@@ -940,6 +1071,14 @@ def _make_handler(uiserver: WebUIServer):
                 if url.path == "/api/bot/soul":
                     name = (parse_qs(url.query).get("name") or [""])[0]
                     return self._json(uiserver.ep_bot_soul(name))
+                if url.path == "/api/preview/list":
+                    return self._json(uiserver.ep_preview_list())
+                if url.path.startswith("/api/dag/"):
+                    run_id = url.path.rsplit("/", 1)[-1]
+                    return self._json(uiserver.ep_dag_render(
+                        {"run_id": run_id}))
+                if url.path == "/api/browser/sessions":
+                    return self._json(uiserver.ep_browser_sessions())
                 self._json({"error": "not found"}, 404)
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
@@ -1007,6 +1146,29 @@ def _make_handler(uiserver: WebUIServer):
                     action = path.rsplit("/", 1)[1]
                     return self._json(uiserver.call(
                         uiserver.ep_skill(action, str(body.get("id") or ""))))
+                if path == "/api/preview/start":
+                    return self._json(uiserver.ep_preview_start(body))
+                if path == "/api/preview/stop":
+                    return self._json(
+                        uiserver.ep_preview_stop(str(body.get("id") or "")))
+                if path == "/api/visual/capture":
+                    return self._json(uiserver.ep_visual_capture(body))
+                if path == "/api/inspector":
+                    return self._json(uiserver.ep_inspector(body))
+                if path == "/api/dag/render":
+                    return self._json(uiserver.ep_dag_render(body))
+                if path == "/api/dag/node/status":
+                    return self._json(uiserver.ep_dag_node_status(body))
+                if path == "/api/dag/node/add":
+                    return self._json(uiserver.ep_dag_node_add(body))
+                if path == "/api/browser/attach":
+                    return self._json(uiserver.ep_browser_attach(body))
+                if path == "/api/browser/navigate":
+                    return self._json(uiserver.ep_browser_navigate(body))
+                if path == "/api/browser/resume":
+                    return self._json(uiserver.ep_browser_resume(body))
+                if path == "/api/browser/inspect":
+                    return self._json(uiserver.ep_browser_inspect(body))
                 self._json({"error": "not found"}, 404)
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
@@ -1022,6 +1184,10 @@ def _make_handler(uiserver: WebUIServer):
                 return self._json(uiserver.ep_group_delete(parts[2]))
             if len(parts) == 3 and parts[:2] == ["api", "devices"]:
                 return self._json(uiserver.ep_device_revoke(parts[2]))
+            if len(parts) == 3 and parts[:2] == ["api", "preview"]:
+                return self._json(uiserver.ep_preview_stop(parts[2]))
+            if len(parts) == 3 and parts[:2] == ["api", "browser"]:
+                return self._json(uiserver.ep_browser_close(parts[2]))
             self._json({"error": "not found"}, 404)
 
         # -- helpers ----------------------------------------------------
