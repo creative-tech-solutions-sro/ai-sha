@@ -394,6 +394,7 @@ tr.flash{animation:flash 1.1s}
     <nav class="nav">
       <button data-view="providers"><svg viewBox="0 0 24 24"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>Providers</button>
       <button data-view="backbones"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M7.6 7.8 11 15.6M16.4 7.8 13 15.6M8.5 6h7"/></svg>Backbones</button>
+      <button data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.09a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.09a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/></svg>Settings</button>
     </nav>
     <div class="spacer"></div>
     <div class="foot">
@@ -518,6 +519,20 @@ tr.flash{animation:flash 1.1s}
       <div class="body">
         <div class="grid" id="sessionGrid"></div>
         <div id="sessionEmpty" class="empty" hidden><div class="big">💬</div>No sessions yet — start a chat to create one.</div>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section class="view" id="v-settings">
+      <div class="head"><div><h2 id="settingsTitle">Settings</h2><div class="sub" id="settingsSub">configure AISHA behavior and integrations</div></div>
+        <div class="grow"></div>
+        <div class="keyrow" style="margin-bottom:14px">
+          <input class="field" id="settingsSearch" placeholder="search settings…" style="flex:1;min-width:200px">
+          <button class="btn ghost small" id="refreshSettings">↻</button>
+        </div>
+      <div class="body">
+        <div class="grid" id="settingsGrid"></div>
+        <div id="settingsEmpty" class="empty" hidden><div class="big">⚙</div>No settings found.</div>
       </div>
     </section>
 
@@ -706,7 +721,7 @@ function toast(title, body="", kind=""){
 }
 
 /* ═══════════════════════════ routing ═══════════════════════════ */
-const VIEW_TITLES = { chat:"Chat", bots:"Bots", groups:"Groups", cron:"Schedule", tasks:"Tasks", sessions:"Sessions", providers:"Providers", backbones:"Backbones" };
+const VIEW_TITLES = { chat:"Chat", bots:"Bots", groups:"Groups", cron:"Schedule", tasks:"Tasks", sessions:"Sessions", providers:"Providers", backbones:"Backbones", settings:"Settings" };
 function go(view){
   if(!VIEW_TITLES[view]) view = "chat";
   document.querySelectorAll(".view").forEach(v=>v.classList.remove("active"));
@@ -718,6 +733,7 @@ function go(view){
   if(view==="cron") renderCron();
   if(view==="groups") renderGroups();
   if(view==="sessions") renderSessions();
+  if(view==="settings") renderSettings();
 }
 document.querySelectorAll(".nav button").forEach(b=> b.onclick=()=>go(b.dataset.view));
 window.addEventListener("hashchange", ()=>go(location.hash.slice(1)));
@@ -798,6 +814,67 @@ async function deleteSession(id){
 $("newChatBtn").onclick = newChat;
 $("refreshSessions").onclick = renderSessions;
 $("sessionSearch").oninput = renderSessions;
+
+/* ═══════════════════════════ settings ═══════════════════════════ */
+const SETTINGS = [
+  {id:"chat", title:"Chat", desc:"Default model, temperature, max iterations, auto-approve"},
+  {id:"sessions", title:"Sessions", desc:"Chat history retention, session titles"},
+  {id:"files", title:"Files", desc:"Read/write/edit tool paths, sandbox rules"},
+  {id:"models", title:"Models", desc:"Provider catalog, default model, fallback chain"},
+  {id:"logs", title:"Logs", desc:"Run traces, tool call history, error log"},
+  {id:"cron", title:"Cron", desc:"Scheduled jobs, schedules, bots"},
+  {id:"skills", title:"Skills", desc:"Installed skills, skill drafts, Hermes/Claude Code import"},
+  {id:"plugins", title:"Plugins", desc:"External plugin registry, install from Hermes/Claude Code"},
+  {id:"mcp", title:"MCP", desc:"Model Context Protocol servers, connections"},
+  {id:"channels", title:"Channels", desc:"Bot messaging channels, groups"},
+  {id:"webhooks", title:"Webhooks", desc:"Incoming/outgoing webhook endpoints"},
+  {id:"pairing", title:"Pairing", desc:"Multi-device pairing, linked devices"},
+  {id:"profiles", title:"Profiles", desc:"Bot personas, SOUL.md, master prompts"},
+  {id:"config", title:"Config", desc:"aisha.toml, environment variables"},
+  {id:"keys", title:"Keys", desc:"Provider API keys, masks, test"},
+  {id:"system", title:"System", desc:"Version, build, diagnostics"},
+  {id:"docs", title:"Documentation", desc:"User guide, API reference, changelog"},
+];
+async function renderSettings(){
+  try{
+    const q = ($("settingsSearch").value||"").toLowerCase();
+    const list = SETTINGS.filter(s=>
+      s.title.toLowerCase().includes(q) || s.desc.toLowerCase().includes(q));
+    const grid = $("settingsGrid");
+    const empty = $("settingsEmpty");
+    if(!list.length){
+      grid.innerHTML = "";
+      empty.hidden = false;
+      return;
+    }
+    empty.hidden = true;
+    grid.innerHTML = list.map(s=>
+      `<div class="session-item" onclick="openSetting('${esc(s.id)}')">
+        <div class="sess-av">${initials(s.title)}</div>
+        <div class="sess-info">
+          <div class="sess-title">${esc(s.title)}</div>
+          <div class="sess-meta">${esc(s.desc)}</div>
+        </div>
+        <div class="sess-act">
+          <button class="iconbtn small" onclick="event.stopPropagation()" title="open">▸</button>
+        </div>
+      </div>`;
+    ).join("");
+  }catch(e){ toast("Settings failed", e.message, "err"); }
+}
+function openSetting(id){
+  toast("Opening "+id+" settings…","","ok");
+  // Individual setting panels are wired below as they are implemented
+  if(id==="keys"){ $("providers").scrollIntoView(); go("providers"); }
+  else if(id==="models"){ go("providers"); }
+  else if(id==="cron"){ go("cron"); }
+  else if(id==="skills"){ go("bots"); }
+  else if(id==="backbones"){ go("backbones"); }
+  else if(id==="changelog"||id==="docs"){ $("changelogBtn").onclick(); }
+  else{ toast(id+" settings panel — coming in next update","","ok"); }
+}
+$("refreshSettings").onclick = renderSettings;
+$("settingsSearch").oninput = renderSettings;
 
 /* ═══════════════════════════ state load ═══════════════════════════ */
 async function loadState(){
