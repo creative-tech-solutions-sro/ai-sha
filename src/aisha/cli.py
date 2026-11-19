@@ -744,7 +744,11 @@ def cmd_serve(app: App, args) -> int:
     """Run the AISHA desktop client: local API + animated web UI."""
     from .webui import WebUIServer, open_window
 
-    server = WebUIServer(app, host=args.host, port=args.port)
+    lan = bool(getattr(args, "lan", False))
+    host = "0.0.0.0" if lan else args.host
+    require_auth = lan or host not in ("127.0.0.1", "localhost")
+    server = WebUIServer(app, host=host, port=args.port,
+                         require_auth=require_auth)
     url = server.start()
     desktop = bool(getattr(args, "desktop", False))
     mode = "desktop window" if desktop else "browser"
@@ -756,6 +760,14 @@ def cmd_serve(app: App, args) -> int:
         f"default model: [cyan]{app.config.default_provider}:"
         f"{app.config.default_model}[/]",
         title="serve", border_style="blue"))
+    if require_auth:
+        code = server.tokens.mint_pair()
+        console.print(Panel.fit(
+            f"[bold]Multi-device mode[/] — device pairing required\n"
+            f"open this link on another device:\n"
+            f"[green]{server.pair_url(code)}[/]\n\n"
+            f"[dim]valid 5 min · single use · run `aisha pair` for a fresh link[/]",
+            title="pair", border_style="green"))
     if not args.no_open:
         if open_window(url, app_mode=desktop):
             console.print(f"[green]✓[/] window opened ({mode})")
@@ -769,6 +781,32 @@ def cmd_serve(app: App, args) -> int:
         console.print("\n[dim]server stopped[/]")
     finally:
         server.stop()
+    return 0
+
+
+def cmd_pair(app: App, args) -> int:
+    """Mint a one-time pairing link for the running server."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    port = getattr(args, "port", None) or 8756
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/pair", method="POST",
+        data=b"{}", headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError):
+        console.print("[red]✗[/] no AISHA server on 127.0.0.1:"
+                      f"{port} — start one with [cyan]aisha serve --lan[/]")
+        return 1
+    console.print(Panel.fit(
+        f"[bold]Pair this device[/]\n"
+        f"[green]{data['url']}[/]\n\n"
+        f"open the link on the phone/PC (browser or AISHA app)\n"
+        f"[dim]valid {int(data.get('expires_in', 300))}s · single use[/]",
+        title="pair", border_style="green"))
     return 0
 
 
@@ -891,6 +929,8 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--port", type=int, default=8756)
     sv.add_argument("--host", default="127.0.0.1",
                     help="loopback only by default (no auth on the API)")
+    sv.add_argument("--lan", action="store_true",
+                    help="listen on all interfaces (device pairing required)")
     sv.add_argument("--no-open", action="store_true",
                     help="don't auto-open the browser")
     sv.set_defaults(func=cmd_serve, desktop=False)
@@ -898,8 +938,15 @@ def build_parser() -> argparse.ArgumentParser:
     dk = sub.add_parser("desktop", help="open the client in a desktop app window")
     dk.add_argument("--port", type=int, default=8756)
     dk.add_argument("--host", default="127.0.0.1")
+    dk.add_argument("--lan", action="store_true",
+                    help="listen on all interfaces (device pairing required)")
     dk.add_argument("--no-open", action="store_true")
     dk.set_defaults(func=cmd_serve, desktop=True)
+
+    pa = sub.add_parser("pair",
+                        help="mint a one-time pairing link for the running server")
+    pa.add_argument("--port", type=int, default=8756)
+    pa.set_defaults(func=cmd_pair)
 
     ch = sub.add_parser("chat-alias", help=argparse.SUPPRESS)
     ch.set_defaults(func=cmd_chat)
@@ -912,7 +959,7 @@ def main(argv: list[str] | None = None) -> int:
     # bare `aisha` or `aisha <prompt>` → chat/ask convenience
     known = {"chat", "ask", "provider", "model", "skill", "bot", "cron",
              "tasks", "backbones", "memory", "search", "doctor", "serve",
-             "desktop", "-h", "--help", "--version"}
+             "desktop", "pair", "-h", "--help", "--version"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         if argv and argv[0] not in known:
             args = parser.parse_args(["ask", *argv])

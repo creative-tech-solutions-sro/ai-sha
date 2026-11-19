@@ -8,7 +8,7 @@ backbones) runs. The UI is a self-contained single-page app served from
     aisha serve     # http://127.0.0.1:8756 + browser/app window
     aisha desktop   # chromeless desktop window (Edge --app mode on Windows)
 
-API (JSON; loopback-only bind on 127.0.0.1, CORS-open, no auth):
+API (JSON; CORS-open):
     GET  /api/state                 bots, models, providers, backbones, cron, tasks
     GET  /api/history?bot=<name>    last dm-session transcript for the UI
     POST /api/chat                  {prompt, bot?, model?, backbone?, auto_approve?} → SSE
@@ -19,6 +19,14 @@ API (JSON; loopback-only bind on 127.0.0.1, CORS-open, no auth):
     POST /api/provider/test         {free_only}  → blocking health results
     POST /api/backbone/test         {}           → blocking health results
     POST /api/skill/approve|reject  {id}
+
+Multi-device (bind non-loopback with ``--lan``):
+    GET  /auth/connect/<code>       redeem a one-time pairing code (from `aisha pair`)
+    POST /api/pair                  mint a fresh pairing code (loopback or token)
+    GET  /api/devices               paired devices (token)
+    DELETE /api/devices/<id>        revoke a device (token)
+    all /api/*                      require X-Aisha-Token header when LAN-bound;
+                                    loopback requests bypass auth
 
 SSE frames carry ``data: {json}\\n\\n``; the stream always ends with
 ``{"type": "done"}``. Tool approvals surface as ``{"type":"approval"}`` frames
@@ -46,6 +54,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
+from .auth import TokenStore, is_loopback
 from .backbones.base import BackboneRequest
 from .bots.manifest import DEFAULT_SOUL
 from .core.events import (
@@ -227,16 +236,25 @@ class WebUIServer:
     """Bridges the AISHA App to HTTP/SSE for the desktop UI."""
 
     def __init__(self, app: Any, host: str = "127.0.0.1",
-                 port: int = DEFAULT_PORT):
+                 port: int = DEFAULT_PORT, require_auth: bool = False):
         self.app = app
         self.host = host
         self.port = port
+        self.require_auth = require_auth
+        self.tokens = TokenStore(app.config.home / "devices.json")
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
         self._httpd: ThreadingHTTPServer | None = None
         self._http_thread: threading.Thread | None = None
         self._approvals: dict[str, dict[str, Any]] = {}
         self._index_html: str | None = None
+
+    def pair_url(self, code: str) -> str:
+        ip = self.host if self.host not in ("0.0.0.0", "::") else None
+        if not ip:
+            from .auth import lan_ip
+            ip = lan_ip() or "127.0.0.1"
+        return f"http://{ip}:{self.port}/auth/connect/{code}"
 
     # -- lifecycle ------------------------------------------------------
     def start(self) -> str:
@@ -254,7 +272,8 @@ class WebUIServer:
             target=self._httpd.serve_forever, name="aisha-ui-http",
             daemon=True)
         self._http_thread.start()
-        return f"http://{self.host}:{self.port}"
+        host = "127.0.0.1" if self.host in ("0.0.0.0", "::") else self.host
+        return f"http://{host}:{self.port}"
 
     def stop(self) -> None:
         if self._httpd is not None:
@@ -709,6 +728,53 @@ class WebUIServer:
             return {"ok": True}
         return {"ok": False}
 
+    # -- multi-device pairing -----------------------------------------
+    def ep_pair(self) -> dict[str, Any]:
+        code = self.tokens.mint_pair()
+        return {"code": code, "url": self.pair_url(code), "expires_in": 300}
+
+    def ep_connect(self, code: str) -> tuple[dict[str, Any] | None, str]:
+        """Redeem a pairing code. Returns (json_or_None, html_page)."""
+        dev = self.tokens.redeem_pair(code)
+        if dev is None:
+            return None, self._pair_page(
+                "", "Pairing code invalid or expired — run `aisha pair` again.")
+        page = self._pair_page(dev.token)
+        return {"ok": True, "token": dev.token, "device": dev.name}, page
+
+    def ep_devices(self) -> dict[str, Any]:
+        return {"devices": [{"id": d.id, "name": d.name,
+                             "created": d.created}
+                            for d in self.tokens.devices()]}
+
+    def ep_device_revoke(self, device_id: str) -> dict[str, Any]:
+        return {"revoked": self.tokens.revoke(device_id)}
+
+    @staticmethod
+    def _pair_page(token: str, message: str = "") -> str:
+        """HTML handoff page: stores the token client-side, then redirects."""
+        if not token:
+            return (f"<!doctype html><meta charset=utf-8>"
+                    f"<title>AISHA — pairing</title><body style=\"font-family:"
+                    f"system-ui;background:#07090f;color:#e9edf7;display:grid;"
+                    f"place-items:center;height:100vh;margin:0\"><div "
+                    f"style=\"text-align:center\"><h1>AISHA</h1><p>{message}"
+                    f"</p></div>")
+        return (
+            "<!doctype html><meta charset=utf-8><title>AISHA — connected</title>"
+            "<style>body{font-family:system-ui;background:#07090f;color:#e9edf7;"
+            "display:grid;place-items:center;height:100vh;margin:0}"
+            "pre{user-select:all;background:#11141d;padding:10px 14px;"
+            "border-radius:10px}</style>"
+            "<div style='text-align:center'><h1>✓ AISHA connected</h1>"
+            "<p id='m'>Saving device token…</p><pre id='t'></pre></div>"
+            f"<script>try{{localStorage.setItem('aisha_token',{json.dumps(token)});"
+            "location.replace('/');}"
+            "catch(e){document.getElementById('m').textContent="
+            "'Paired — paste this token into the client:';"
+            f"document.getElementById('t').textContent={json.dumps(token)};}}</script>"
+        )
+
 
 # ---------------------------------------------------------------------------
 # HTTP handler
@@ -738,6 +804,35 @@ def _make_handler(uiserver: WebUIServer):
             self._cors()
             self.end_headers()
             self.wfile.write(data)
+
+        def _html(self, html: str, status: int = 200) -> None:
+            data = html.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self._cors()
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _gate(self) -> bool:
+            """Device-auth gate (LAN binds only). True = 401 already sent."""
+            if not uiserver.require_auth:
+                return False
+            path = urlparse(self.path).path
+            if (path.startswith("/auth/connect/")
+                    or path in ("/", "/index.html", "/api/ping")):
+                return False
+            if is_loopback(self.client_address[0]):
+                return False
+            token = self.headers.get("X-Aisha-Token") or ""
+            if not token:
+                token = (parse_qs(urlparse(self.path).query)
+                         .get("token") or [""])[0]
+            if uiserver.tokens.verify(token):
+                return False
+            self._json({"error": "unauthorized",
+                        "hint": "pair this device with `aisha pair`"}, 401)
+            return True
 
         def _body(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or 0)
@@ -789,13 +884,19 @@ def _make_handler(uiserver: WebUIServer):
 
         def do_GET(self) -> None:
             url = urlparse(self.path)
+            if self._gate():
+                return
             try:
                 if url.path in ("/", "/index.html"):
                     return self._index()
+                if url.path.startswith("/auth/connect/"):
+                    return self._connect(url)
                 if url.path == "/api/ping":
                     return self._json({"ok": True, "version": __version__})
                 if url.path == "/api/state":
                     return self._json(uiserver.call(uiserver.ep_state()))
+                if url.path == "/api/devices":
+                    return self._json(uiserver.ep_devices())
                 if url.path == "/api/history":
                     q = parse_qs(url.query)
                     bot = (q.get("bot") or [""])[0]
@@ -811,6 +912,8 @@ def _make_handler(uiserver: WebUIServer):
 
         def do_POST(self) -> None:
             url = urlparse(self.path)
+            if self._gate():
+                return
             try:
                 body = self._body()
             except ValueError as exc:
@@ -819,6 +922,8 @@ def _make_handler(uiserver: WebUIServer):
                 path = url.path
                 if path == "/api/chat":
                     return self._chat(body)
+                if path == "/api/pair":
+                    return self._json(uiserver.ep_pair())
                 if path == "/api/approve":
                     ok = uiserver.resolve_approval(
                         str(body.get("id") or ""), bool(body.get("allow")))
@@ -868,11 +973,15 @@ def _make_handler(uiserver: WebUIServer):
 
         def do_DELETE(self) -> None:
             url = urlparse(self.path)
+            if self._gate():
+                return
             parts = url.path.strip("/").split("/")
             if len(parts) == 3 and parts[:2] == ["api", "cron"]:
                 return self._json(uiserver.ep_cron_remove(parts[2]))
             if len(parts) == 3 and parts[:2] == ["api", "group"]:
                 return self._json(uiserver.ep_group_delete(parts[2]))
+            if len(parts) == 3 and parts[:2] == ["api", "devices"]:
+                return self._json(uiserver.ep_device_revoke(parts[2]))
             self._json({"error": "not found"}, 404)
 
         # -- helpers ----------------------------------------------------
@@ -889,6 +998,20 @@ def _make_handler(uiserver: WebUIServer):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(data)
+
+        def _connect(self, url) -> None:
+            """One-time pairing handoff: HTML page (browser/WebView) or JSON (SPA)."""
+            code = url.path.rsplit("/", 1)[-1]
+            data, page = uiserver.ep_connect(code)
+            wants_json = ("application/json" in (self.headers.get("Accept") or "")
+                          or "format=json" in url.query)
+            if data is None:
+                if wants_json:
+                    return self._json({"error": "invalid or expired code"}, 403)
+                return self._html(page, 403)
+            if wants_json:
+                return self._json(data)
+            return self._html(page)
 
         def _chat(self, body: dict[str, Any]) -> None:
             q: queue.Queue = queue.Queue()

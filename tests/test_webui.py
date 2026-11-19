@@ -454,3 +454,100 @@ def test_group_history_persists_sender(base: str, server: WebUIServer) -> None:
     assert msgs[0]["role"] == "user" and msgs[0]["content"] == "hello all"
     assert msgs[1]["role"] == "assistant" and msgs[1]["name"] == "helper"
     assert "bot helper says" in msgs[1]["content"]
+
+
+# ---------------------------------------------------------------------------
+# multi-device auth (LAN bind + pairing)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def lan_server(cfg):
+    """Server bound to all interfaces with device auth required."""
+    app = FakeApp(cfg)
+    srv = WebUIServer(app, host="0.0.0.0", port=0, require_auth=True)
+    srv.start()
+    yield srv
+    srv.stop()
+
+
+@pytest.fixture
+def lan_base(lan_server: WebUIServer) -> str:
+    from aisha.auth import lan_ip
+
+    ip = lan_ip()
+    if not ip:
+        pytest.skip("no non-loopback interface available")
+    return f"http://{ip}:{lan_server.port}"
+
+
+def _pair(base_lan: str, server: WebUIServer) -> tuple[str, str]:
+    """Redeem a fresh pairing code from the loopback side; returns (code, token)."""
+    r = httpx.post(f"http://127.0.0.1:{server.port}/api/pair", timeout=10)
+    assert r.status_code == 200
+    code = r.json()["code"]
+    r = httpx.get(f"{base_lan}/auth/connect/{code}",
+                  headers={"Accept": "application/json"}, timeout=10)
+    assert r.status_code == 200
+    return code, r.json()["token"]
+
+
+def test_lan_state_requires_token(lan_base: str) -> None:
+    r = httpx.get(lan_base + "/api/state", timeout=10)
+    assert r.status_code == 401
+    assert r.json()["error"] == "unauthorized"
+
+
+def test_lan_spa_shell_open(lan_base: str) -> None:
+    # the static shell stays reachable so the pairing screen can render
+    r = httpx.get(lan_base + "/", timeout=10)
+    assert r.status_code == 200
+    assert "pairing" in r.text
+
+
+def test_lan_pair_flow_token_header(lan_base: str, lan_server: WebUIServer) -> None:
+    _, token = _pair(lan_base, lan_server)
+    r = httpx.get(lan_base + "/api/state",
+                  headers={"X-Aisha-Token": token}, timeout=10)
+    assert r.status_code == 200
+    assert "bots" in r.json()
+
+
+def test_lan_pair_code_single_use(lan_base: str, lan_server: WebUIServer) -> None:
+    code, _ = _pair(lan_base, lan_server)
+    r = httpx.get(f"{lan_base}/auth/connect/{code}",
+                  headers={"Accept": "application/json"}, timeout=10)
+    assert r.status_code == 403
+
+
+def test_lan_connect_html_page(lan_base: str, lan_server: WebUIServer) -> None:
+    r = httpx.post(f"http://127.0.0.1:{lan_server.port}/api/pair", timeout=10)
+    code = r.json()["code"]
+    r = httpx.get(f"{lan_base}/auth/connect/{code}", timeout=10)   # browser path
+    assert r.status_code == 200
+    assert "aisha_token" in r.text and "location.replace" in r.text
+
+
+def test_lan_devices_revoke(lan_base: str, lan_server: WebUIServer) -> None:
+    _, token = _pair(lan_base, lan_server)
+    hdr = {"X-Aisha-Token": token}
+    r = httpx.get(lan_base + "/api/devices", headers=hdr, timeout=10)
+    assert r.status_code == 200
+    devices = r.json()["devices"]
+    assert len(devices) == 1
+    r = httpx.delete(lan_base + f"/api/devices/{devices[0]['id']}",
+                     headers=hdr, timeout=10)
+    assert r.json()["revoked"] is True
+    r = httpx.get(lan_base + "/api/state", headers=hdr, timeout=10)
+    assert r.status_code == 401
+
+
+def test_lan_chat_sse_with_token(lan_base: str, lan_server: WebUIServer) -> None:
+    _, token = _pair(lan_base, lan_server)
+    with httpx.stream("POST", lan_base + "/api/chat", timeout=15,
+                      headers={"X-Aisha-Token": token},
+                      json={"prompt": "hi"}) as r:
+        assert r.status_code == 200
+        raw = r.read().decode("utf-8")
+    assert '"done"' in raw
+
