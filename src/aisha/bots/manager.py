@@ -159,10 +159,11 @@ class BotManager:
         delegation_hops: int = 1,
         model_ref: str | None = None,
         persist: bool = True,
+        session_id: str | None = None,
     ) -> AsyncIterator[Event]:
         """Run one persona turn for a bot; yields events."""
         bot = self.get(bot_name)
-        session_id = self.db.get_or_create_session(bot.name, thread)
+        session_id = session_id or self.db.get_or_create_session(bot.name, thread)
         system = self.system_for(bot)
         tool_ctx = self._tool_ctx(bot, thread, delegation_hops, emit, approve,
                                   interactive, cron=self.cron)

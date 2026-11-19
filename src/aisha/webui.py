@@ -421,6 +421,48 @@ class WebUIServer:
                               "name": m.get("name")}
                              for m in app.db.history(sid)]}
 
+    # -- sessions (browse back) ------------------------------------------
+    def ep_sessions(self) -> dict[str, Any]:
+        """List all chat sessions, newest first, with message counts."""
+        app = self.app
+        rows = app.db.list_sessions(limit=200)
+        out = []
+        for s in rows:
+            sid = s["id"]
+            out.append({
+                "id": sid,
+                "bot": s.get("bot") or "",
+                "channel": s.get("channel") or "",
+                "title": s.get("title") or "(untitled)",
+                "created_at": s.get("created_at"),
+                "updated_at": s.get("updated_at"),
+                "message_count": app.db.message_count(sid),
+            })
+        return {"sessions": out}
+
+    def ep_session_history(self, session_id: str) -> dict[str, Any]:
+        """Return full history for a specific session id."""
+        app = self.app
+        msgs = app.db.history(session_id)
+        return {"messages": [{"role": m["role"], "content": m["content"],
+                              "name": m.get("name")}
+                             for m in msgs],
+                "session_id": session_id}
+
+    def ep_session_title(self, session_id: str,
+                         body: dict[str, Any]) -> dict[str, Any]:
+        """Rename a session."""
+        app = self.app
+        title = str(body.get("title") or "").strip() or None
+        app.db.touch_session(session_id, title=title)
+        return {"ok": True, "id": session_id, "title": title}
+
+    def ep_session_delete(self, session_id: str) -> dict[str, Any]:
+        """Delete a session and all its messages."""
+        app = self.app
+        app.db.delete_session(session_id)
+        return {"ok": True, "id": session_id}
+
     async def ep_stream_chat(self, body: dict[str, Any], emit) -> None:
         app = self.app
         prompt = str(body.get("prompt") or "").strip()
@@ -429,6 +471,7 @@ class WebUIServer:
         model = body.get("model") or None
         auto = bool(body.get("auto_approve"))
         thread = "dm"
+        session_id = str(body.get("session_id") or "").strip() or None
 
         if not prompt:
             emit({"type": "error", "message": "empty prompt"})
@@ -451,10 +494,25 @@ class WebUIServer:
                 await self._stream_group(group, prompt, emit, approve, model)
                 return
             ctx = self._tool_ctx(bot, thread, approve)
+            # resolve / create the session for this turn
+            if session_id:
+                sid = session_id
+            elif bot:
+                sid = app.db.get_or_create_session(bot, "dm")
+                if app.db.message_count(sid) == 0:
+                    app.db.touch_session(sid, title=prompt[:60])
+            elif backbone != "native":
+                sid = app.db.get_or_create_session("", thread)
+                if app.db.message_count(sid) == 0:
+                    app.db.touch_session(sid, title=prompt[:60])
+            else:
+                sid = app.db.get_or_create_session("", thread)
+                if app.db.message_count(sid) == 0:
+                    app.db.touch_session(sid, title=prompt[:60])
             if bot:
                 events = app.manager.run_turn(
                     bot, prompt, thread=thread, approve=approve,
-                    interactive=True, model_ref=model)
+                    interactive=True, model_ref=model, session_id=sid)
             elif backbone != "native":
                 sid = app.db.get_or_create_session("", thread)
                 events = app.router().stream(
@@ -464,7 +522,6 @@ class WebUIServer:
                         meta={"tool_ctx": ctx}),
                     hint=None if backbone == "auto" else backbone)
             else:
-                sid = app.db.get_or_create_session("", thread)
                 events = app.loop.run(
                     session_id=sid, user_input=prompt,
                     system=app.system_prompt(), model_ref=model,
@@ -1146,6 +1203,15 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json(uiserver.ep_tts_voices())
                 if url.path == "/api/changelog":
                     return self._json(uiserver.ep_changelog())
+                if url.path == "/api/sessions":
+                    return self._json(uiserver.ep_sessions())
+                if url.path.startswith("/api/session/"):
+                    parts = url.path.strip("/").split("/")
+                    # /api/session/<id>/history
+                    if len(parts) == 3 and parts[2] == "history":
+                        return self._json(
+                            uiserver.ep_session_history(parts[1]))
+                    self._json({"error": "not found"}, 404)
                 self._json({"error": "not found"}, 404)
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
@@ -1238,6 +1304,11 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json(uiserver.ep_browser_inspect(body))
                 if path == "/api/tts/speak":
                     return self._json(uiserver.ep_tts_speak(body))
+                if path.startswith("/api/session/"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) == 3 and parts[2] == "title":
+                        return self._json(
+                            uiserver.ep_session_title(parts[1], body))
                 self._json({"error": "not found"}, 404)
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
@@ -1257,6 +1328,8 @@ def _make_handler(uiserver: WebUIServer):
                 return self._json(uiserver.ep_preview_stop(parts[2]))
             if len(parts) == 3 and parts[:2] == ["api", "browser"]:
                 return self._json(uiserver.ep_browser_close(parts[2]))
+            if len(parts) == 2 and parts[:1] == ["api", "session"]:
+                return self._json(uiserver.ep_session_delete(parts[1]))
             self._json({"error": "not found"}, 404)
 
         # -- helpers ----------------------------------------------------
