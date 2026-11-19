@@ -551,3 +551,54 @@ def test_lan_chat_sse_with_token(lan_base: str, lan_server: WebUIServer) -> None
         raw = r.read().decode("utf-8")
     assert '"done"' in raw
 
+
+# ---------------------------------------------------------------------------
+# checkpoint endpoints + ref expansion through chat (loopback, no auth)
+
+
+def _server_root(server: WebUIServer):
+    return server.app.config.root
+
+def test_checkpoints_list_rollback(base: str, server: WebUIServer) -> None:
+    root = _server_root(server)
+    f = root / "seed.txt"
+    f.write_text("original content")
+
+    from aisha.checkpoints import CheckpointStore
+    cp_id = CheckpointStore(root).snapshot([f], reason="seed")
+
+    # list endpoint
+    r = httpx.get(base + "/api/checkpoints", timeout=10)
+    assert r.status_code == 200
+    ids = [c["id"] for c in r.json()["checkpoints"]]
+    assert cp_id in ids
+
+    # modify then rollback
+    f.write_text("changed content")
+    assert f.read_text() == "changed content"
+    r = httpx.post(base + "/api/rollback", timeout=10,
+                   json={"id": cp_id})
+    assert r.status_code == 200
+    assert "seed.txt" in r.json()["restored"]
+    assert f.read_text() == "original content"
+
+
+def test_checkpoint_rollback_unknown(base: str) -> None:
+    r = httpx.post(base + "/api/rollback", timeout=10,
+                   json={"id": "nope"})
+    assert r.status_code == 404
+
+
+def test_chat_expands_file_ref(base: str, server: WebUIServer) -> None:
+    root = _server_root(server)
+    (root / "todo.txt").write_text("fix the login bug")
+
+    with httpx.stream("POST", base + "/api/chat", timeout=15,
+                      json={"prompt": "read @todo.txt"}) as r:
+        assert r.status_code == 200
+        raw = r.read().decode("utf-8")
+    # ref expansion ran -> status frame reports the attached ref
+    assert "attached 1 ref" in raw and "todo.txt" in raw
+
+
+

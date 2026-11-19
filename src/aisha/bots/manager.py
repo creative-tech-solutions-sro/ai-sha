@@ -105,6 +105,7 @@ class BotManager:
     def _tool_ctx(self, bot: BotConfig | None, thread: str, hops: int,
                   emit: EmitCB | None, approve: ApproveCB | None,
                   interactive: bool, cron: Any = None):
+        from ..hooks import tool_extras
         from ..tools.registry import ToolContext
         return ToolContext(
             config=self.config,
@@ -117,7 +118,8 @@ class BotManager:
             manager=self,
             cron=cron,
             skills=self.skills,
-            extra={"thread_id": thread, "hops": hops},
+            extra={"thread_id": thread, "hops": hops,
+                   **tool_extras(self.config.root)},
         )
 
     # ------------------------------------------------------------------

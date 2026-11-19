@@ -107,6 +107,7 @@ class App:
     # -- tool context ---------------------------------------------------
     def tool_ctx(self, bot: str = "", thread: str = "dm",
                  interactive: bool = True) -> ToolContext:
+        from .hooks import tool_extras
         return ToolContext(
             config=self.config,
             cwd=self.config.root,
@@ -117,7 +118,7 @@ class App:
             manager=self.manager,
             cron=self.cron,
             skills=self.skills,
-            extra={"thread_id": thread},
+            extra={"thread_id": thread, **tool_extras(self.config.root)},
         )
 
     # -- system prompt (shared by CLI chat and the desktop client) -----
@@ -265,6 +266,20 @@ async def _chat_async(app: App, args) -> int:
             backbone = user.split(None, 1)[1].strip()
             console.print(f"[dim]backbone → {backbone}[/]")
             continue
+        if user == "/rollback":
+            _cmd_rollback(app, "")
+            continue
+        if user.startswith("/rollback "):
+            _cmd_rollback(app, user.split(None, 1)[1].strip())
+            continue
+
+        # @file / @url context references (Hermes-style inline expansion)
+        from .refs import expand_refs
+        user, refs = await expand_refs(user, app.config.root)
+        if refs:
+            console.print(f"[dim]attached {len(refs)} ref"
+                          f"{'s' if len(refs) > 1 else ''}: "
+                          + ", ".join(refs) + "[/]")
 
         session_id = app.db.get_or_create_session(bot, "dm")
         try:
@@ -477,6 +492,38 @@ def cmd_bot(app: App, args) -> int:
     if args.action == "send":
         return asyncio.run(_bot_send_async(app, args))
     return 1
+
+
+def _cmd_rollback(app: App, cp_id: str) -> None:
+    """Restore a file-change checkpoint (latest when id is empty)."""
+    from rich.panel import Panel
+
+    from .checkpoints import CheckpointStore
+
+    store = CheckpointStore(app.config.root)
+    if not cp_id:
+        items = store.list()
+        if not items:
+            console.print("[yellow]![/] no checkpoints yet")
+            return
+        console.print(Panel.fit(
+            "\n".join(f"[cyan]{c['id']}[/]  {c.get('reason', '')}  "
+                      f"[dim]{len(c.get('files', []))} file(s)[/]"
+                      for c in items[:10]),
+            title="checkpoints (newest first)", border_style="blue"))
+        console.print("[dim]run /rollback <id> to restore[/]")
+        return
+    try:
+        restored = store.rollback(cp_id)
+    except ValueError as exc:
+        console.print(f"[red]✗[/] {exc}")
+        return
+    if not restored:
+        console.print("[yellow]![/] checkpoint had no restorable files")
+        return
+    console.print(f"[green]✓[/] restored {len(restored)} file(s):")
+    for rel in restored:
+        console.print(f"  [dim]{rel}[/]")
 
 
 def _print_bots(app: App) -> None:
@@ -810,6 +857,12 @@ def cmd_pair(app: App, args) -> int:
     return 0
 
 
+def cmd_rollback(app: App, args) -> int:
+    """List checkpoints, or restore one by id."""
+    _cmd_rollback(app, getattr(args, "id", "") or "")
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # parser
 # ---------------------------------------------------------------------------
@@ -948,6 +1001,12 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--port", type=int, default=8756)
     pa.set_defaults(func=cmd_pair)
 
+    rb = sub.add_parser("rollback",
+                        help="list or restore file-change checkpoints")
+    rb.add_argument("id", nargs="?", default="",
+                    help="checkpoint id (omit to list)")
+    rb.set_defaults(func=cmd_rollback)
+
     ch = sub.add_parser("chat-alias", help=argparse.SUPPRESS)
     ch.set_defaults(func=cmd_chat)
     return p
@@ -959,7 +1018,7 @@ def main(argv: list[str] | None = None) -> int:
     # bare `aisha` or `aisha <prompt>` → chat/ask convenience
     known = {"chat", "ask", "provider", "model", "skill", "bot", "cron",
              "tasks", "backbones", "memory", "search", "doctor", "serve",
-             "desktop", "pair", "-h", "--help", "--version"}
+             "desktop", "pair", "rollback", "-h", "--help", "--version"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         if argv and argv[0] not in known:
             args = parser.parse_args(["ask", *argv])

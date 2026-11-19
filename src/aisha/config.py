@@ -59,6 +59,7 @@ class AishaConfig:
     max_iterations: int = 40
     context_window: int = 64_000
     compression_threshold: float = 0.80
+    fallback: list[str] = field(default_factory=list)  # failover model refs
 
     # paths
     bots_dir: Path = Path("bots")
@@ -93,6 +94,7 @@ _DEFAULTS: dict[str, Any] = {
         "max_iterations": 40,
         "context_window": 64_000,
         "compression_threshold": 0.80,
+        "fallback": [],
     },
     "paths": {
         "bots": "bots",
@@ -256,6 +258,7 @@ def load_config(root: Path | None = None) -> AishaConfig:
         max_iterations=int(core.get("max_iterations", 40)),
         context_window=int(core.get("context_window", 64_000)),
         compression_threshold=float(core.get("compression_threshold", 0.80)),
+        fallback=[str(x) for x in (core.get("fallback") or []) if str(x).strip()],
         bots_dir=Path(paths.get("bots", "bots")),
         skills_dir=Path(paths.get("skills", "skills")),
         memory_shared_dir=Path(paths.get("memory_shared", "memory/shared")),

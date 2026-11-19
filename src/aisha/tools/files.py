@@ -14,6 +14,17 @@ def _resolve(ctx, path: str) -> Path:
     return p
 
 
+def _checkpoint(ctx, p: Path, tool: str) -> None:
+    """Snapshot the file before a write (best effort — never blocks the tool)."""
+    store = ctx.extra.get("checkpoints")
+    if store is None:
+        return
+    try:
+        store.snapshot([p], reason=f"before {tool}")
+    except Exception:  # noqa: BLE001 — checkpoints must not break writes
+        pass
+
+
 @REGISTRY.tool(
     "read_file",
     "Read a text file. Returns content with 1-based line numbers.",
@@ -60,6 +71,7 @@ def read_file(ctx, path: str, offset: int = 1, limit: int = 2000) -> str:
 )
 def write_file(ctx, path: str, content: str) -> str:
     p = _resolve(ctx, path)
+    _checkpoint(ctx, p, "write_file")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
     return f"wrote {len(content)} chars to {p}"
@@ -95,6 +107,7 @@ def edit_file(ctx, path: str, old_string: str, new_string: str,
         return f"[ambiguous] old_string matches {count} times; add more context or set replace_all"
     new_text = text.replace(old_string, new_string) if replace_all \
         else text.replace(old_string, new_string, 1)
+    _checkpoint(ctx, p, "edit_file")
     p.write_text(new_text, encoding="utf-8")
     n = count if replace_all else 1
     return f"replaced {n} occurrence(s) in {p}"

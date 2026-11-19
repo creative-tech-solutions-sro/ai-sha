@@ -339,11 +339,13 @@ class WebUIServer:
 
     # -- tool context ---------------------------------------------------
     def _tool_ctx(self, bot: str, thread: str, approve) -> ToolContext:
+        from .hooks import tool_extras
         app = self.app
         return ToolContext(
             config=app.config, cwd=app.config.root, bot=bot, interactive=True,
             approve=approve, db=app.db, manager=app.manager, cron=app.cron,
-            skills=app.skills, extra={"thread_id": thread},
+            skills=app.skills, extra={"thread_id": thread,
+                                      **tool_extras(app.config.root)},
         )
 
     # -- endpoints (coroutines run on the AISHA loop) -------------------
@@ -427,6 +429,15 @@ class WebUIServer:
             emit({"type": "error", "message": "empty prompt"})
             emit({"type": "done"})
             return
+
+        # @file / @url context references (Hermes-style inline expansion)
+        from .refs import expand_refs
+        prompt, refs = await expand_refs(prompt, app.config.root)
+        if refs:
+            emit({"type": "status",
+                  "message": f"attached {len(refs)} ref"
+                             f"{'s' if len(refs) > 1 else ''}: "
+                             + ", ".join(refs)})
 
         approve = self._make_approve(emit, auto)
         try:
@@ -750,6 +761,27 @@ class WebUIServer:
     def ep_device_revoke(self, device_id: str) -> dict[str, Any]:
         return {"revoked": self.tokens.revoke(device_id)}
 
+    # -- checkpoints (file-change rollback) ------------------------------
+    def _checkpoints(self):
+        from .checkpoints import CheckpointStore
+
+        return CheckpointStore(self.app.config.root)
+
+    def ep_checkpoints(self) -> dict[str, Any]:
+        items = self._checkpoints().list()
+        return {"checkpoints": [{"id": c.get("id", ""),
+                                 "time": c.get("time", 0),
+                                 "reason": c.get("reason", ""),
+                                 "files": len(c.get("files", []))}
+                                for c in items]}
+
+    def ep_rollback(self, cp_id: str = "") -> dict[str, Any]:
+        try:
+            restored = self._checkpoints().rollback(cp_id)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+        return {"restored": restored, "id": cp_id or "latest"}
+
     @staticmethod
     def _pair_page(token: str, message: str = "") -> str:
         """HTML handoff page: stores the token client-side, then redirects."""
@@ -897,6 +929,8 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json(uiserver.call(uiserver.ep_state()))
                 if url.path == "/api/devices":
                     return self._json(uiserver.ep_devices())
+                if url.path == "/api/checkpoints":
+                    return self._json(uiserver.ep_checkpoints())
                 if url.path == "/api/history":
                     q = parse_qs(url.query)
                     bot = (q.get("bot") or [""])[0]
@@ -928,6 +962,12 @@ def _make_handler(uiserver: WebUIServer):
                     ok = uiserver.resolve_approval(
                         str(body.get("id") or ""), bool(body.get("allow")))
                     return self._json({"ok": ok})
+                if path == "/api/rollback":
+                    try:
+                        return self._json(
+                            uiserver.ep_rollback(str(body.get("id") or "")))
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 404)
                 if path == "/api/bot/send":
                     return self._json(uiserver.call(uiserver.ep_bot_send(body)))
                 if path == "/api/cron":

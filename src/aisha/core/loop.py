@@ -44,6 +44,11 @@ class AgentLoop:
         self.tools = tools
         self.db = db
 
+    def _fallback_chain(self, primary: str | None) -> list[str]:
+        """Failover candidates: config `core.fallback`, minus the primary."""
+        fallback = getattr(self.config, "fallback", None) or []
+        return [ref for ref in fallback if ref and ref != primary]
+
     # ------------------------------------------------------------------
     async def run(
         self,
@@ -62,15 +67,34 @@ class AgentLoop:
         temperature: float | None = None,
     ) -> AsyncIterator[Event]:
         """Run one user turn; yields events, terminates with RunFinished."""
-        tool_ctx = tool_ctx or ToolContext(config=self.config, cwd=self.config.root)
+        if tool_ctx is None:
+            from ..hooks import tool_extras
+            tool_ctx = ToolContext(config=self.config, cwd=self.config.root,
+                                   extra=tool_extras(self.config.root))
         max_iter = max_iterations or self.config.max_iterations
+        hooks = tool_ctx.extra.get("hooks")
+        if hooks is not None:
+            await hooks.fire("on_run_start", prompt=str(user_input)[:500])
 
         try:
             resolved = self.providers.resolve(model_ref)
         except ProviderError as exc:
-            yield ErrorEvent(str(exc))
-            yield RunFinished(reason="error", session_id=session_id)
-            return
+            # primary ref unusable (unknown model / no catalog entry) —
+            # try the configured failover chain before giving up
+            for alt in self._fallback_chain(model_ref):
+                try:
+                    resolved = self.providers.resolve(alt)
+                    yield StatusEvent(f"{model_ref or 'default model'} "
+                                      f"unavailable — using {alt}")
+                    break
+                except ProviderError:
+                    continue
+            else:
+                if hooks is not None:
+                    await hooks.fire("on_error", error=str(exc)[:500])
+                yield ErrorEvent(str(exc))
+                yield RunFinished(reason="error", session_id=session_id)
+                return
 
         yield RunStarted(session_id=session_id, model=resolved.ref,
                          backbone=backbone, bot=bot)
@@ -100,24 +124,53 @@ class AgentLoop:
                     context_window=self.config.context_window)
                 messages = [messages[0], *compressed]
 
-            # ---- model call -------------------------------------------
+            # ---- model call (with provider failover) --------------------
             response = None
-            try:
-                async for ev in self.llm.stream(
-                    resolved, messages,
-                    tools=schemas or None,
-                    temperature=temperature,
-                ):
-                    if isinstance(ev, ModelComplete):
-                        response = ev.response
-                    else:
-                        yield ev
-            except ProviderError as exc:
-                yield ErrorEvent(str(exc), retriable=True)
-                yield RunFinished(reason="error", session_id=session_id)
-                return
+            candidates = self._fallback_chain(resolved.ref)
+            tried: set[str] = {resolved.ref}
+            yielded_any = False
+            while True:
+                try:
+                    async for ev in self.llm.stream(
+                        resolved, messages,
+                        tools=schemas or None,
+                        temperature=temperature,
+                    ):
+                        if isinstance(ev, ModelComplete):
+                            response = ev.response
+                        else:
+                            yielded_any = True
+                            yield ev
+                    break
+                except ProviderError as exc:
+                    # only fail over before any output was shown — replaying
+                    # a partial stream would duplicate text in the transcript
+                    nxt = None
+                    if not yielded_any:
+                        while candidates:
+                            cand = candidates.pop(0)
+                            if cand in tried:
+                                continue
+                            try:
+                                nxt = self.providers.resolve(cand)
+                            except ProviderError:
+                                continue
+                            tried.add(cand)
+                            break
+                    if nxt is None:
+                        if hooks is not None:
+                            await hooks.fire("on_error", error=str(exc)[:500])
+                        yield ErrorEvent(str(exc), retriable=True)
+                        yield RunFinished(reason="error", session_id=session_id)
+                        return
+                    yield StatusEvent(f"{resolved.ref} failed — "
+                                      f"falling back to {nxt.ref}")
+                    resolved = nxt
+                    response = None
 
             if response is None:
+                if hooks is not None:
+                    await hooks.fire("on_error", error="model returned no response")
                 yield ErrorEvent("model returned no response")
                 yield RunFinished(reason="error", session_id=session_id)
                 return
@@ -146,6 +199,8 @@ class AgentLoop:
 
             # ---- no tool calls → done ---------------------------------
             if not response.tool_calls:
+                if hooks is not None:
+                    await hooks.fire("on_run_end", reason="stop")
                 yield RunFinished(reason="stop", session_id=session_id)
                 return
 
@@ -169,6 +224,8 @@ class AgentLoop:
             if iteration == max_iter - 1:
                 break
 
+        if hooks is not None:
+            await hooks.fire("on_run_end", reason="max_iterations")
         yield RunFinished(reason="max_iterations", session_id=session_id)
 
     # ------------------------------------------------------------------

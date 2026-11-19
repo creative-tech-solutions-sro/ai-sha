@@ -113,6 +113,11 @@ class ToolRegistry:
             if not allowed:
                 return f"User denied approval for tool '{name}'.", False, True
 
+        hooks = ctx.extra.get("hooks")
+        if hooks is not None:
+            await hooks.fire("pre_tool", tool=name,
+                             args=str(arguments or {})[:300])
+
         try:
             kwargs = _bind_arguments(spec, arguments or {})
             if spec.is_async():
@@ -121,11 +126,19 @@ class ToolRegistry:
                 result = spec.handler(ctx, **kwargs)
             text = result if isinstance(result, str) else json.dumps(
                 result, ensure_ascii=False, default=str)
-            return _truncate(text), False, False
+            out = (_truncate(text), False, False)
         except TypeError as exc:
-            return f"Invalid arguments for '{name}': {exc}", True, False
+            out = (f"Invalid arguments for '{name}': {exc}", True, False)
         except Exception as exc:  # noqa: BLE001 — tools must not kill the loop
-            return f"Tool '{name}' failed: {type(exc).__name__}: {exc}", True, False
+            out = (f"Tool '{name}' failed: {type(exc).__name__}: {exc}",
+                   True, False)
+
+        if hooks is not None:
+            await hooks.fire(
+                "post_tool", tool=name,
+                status="error" if out[1] else "ok",
+                result=out[0][:200])
+        return out
 
 
 # ---------------------------------------------------------------------------
