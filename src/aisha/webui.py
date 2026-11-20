@@ -1603,9 +1603,9 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json(uiserver.ep_settings_list())
                 if url.path.startswith("/api/settings/"):
                     parts = url.path.strip("/").split("/")
-                    if len(parts) == 2:
+                    if len(parts) == 3:
                         return self._json(
-                            uiserver.ep_settings_get(parts[1]))
+                            uiserver.ep_settings_get(parts[2]))
                     self._json({"error": "not found"}, 404)
                 if url.path == "/api/mcp/servers":
                     return self._json(uiserver.ep_mcp_servers())
@@ -1618,6 +1618,8 @@ def _make_handler(uiserver: WebUIServer):
                     if len(parts) == 2:
                         return self._json(uiserver.ep_app_get(parts[1]))
                     self._json({"error": "not found"}, 404)
+                if url.path == "/api/git/status":
+                    return self._json(uiserver.ep_git_status())
                 if url.path.startswith("/api/session/"):
                     parts = url.path.strip("/").split("/")
                     # /api/session/<id>/history

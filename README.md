@@ -8,8 +8,7 @@
 A from-scratch Python 3.12 agent harness that combines the best ideas from
 Hermes Agent (Nous Research), OpenCode v2 (anomalyco), and Odysseus — without
 forking any of them. AISHA is a local-first, multi-provider, fail-closed agent
-execution harness with sessions, visual thinking, MCP support, git automation,
-and an animated desktop client.
+execution harness with sessions, visual thinking, MCP support, git automation, multilangual voice response and an animated desktop client.
 
 > Built by someone who read three agent repos, got annoyed, and decided to write
 > their own. With blackjack. And hookers. (Actually just hooks. And checkpoints.
@@ -20,7 +19,6 @@ and an animated desktop client.
 ## 🎯 Table of Contents
 
 - [Executive Technical Documentation](#executive-technical-documentation)
-- [Sarcastic Black Humor (Jimmy Carr Style)](#sarcastic-black-humor-jimmy-carr-style)
 - [Feature Matrix](#feature-matrix)
 - [Installation](#installation)
 - [Quick Start](#quick-start)
@@ -570,9 +568,9 @@ patterns are informed by its design.
 
 ---
 
-## 💀 Sarcastic Black Humor (Jimmy Carr Style)
+## 💀 Our CEO Said
 
-*Or: "Why I built this instead of just using one of the seventeen other agent
+*Or: "Why We built this instead of just using one of the seventeen other agent
 frameworks that already exist."*
 
 ---

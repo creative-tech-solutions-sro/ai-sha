@@ -872,8 +872,7 @@ def cmd_git(app: App, args) -> int:
         GitBlockedError, assert_git_allowed, inspect_git_state,
         open_or_update_pr, rollback_checkpoint, stage_and_commit,
     )
-    from .core.gates import GateVerdict, evaluate_permission_policy,
-        mint_override_token
+    from .core.gates import GateVerdict, evaluate_permission_policy, mint_override_token
 
     sub = getattr(args, "git_sub", "status")
     root = app.config.root

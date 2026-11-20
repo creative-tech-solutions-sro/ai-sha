@@ -533,6 +533,13 @@ tr.flash{animation:flash 1.1s}
       <div class="body">
         <div class="grid" id="settingsGrid"></div>
         <div id="settingsEmpty" class="empty" hidden><div class="big">⚙</div>No settings found.</div>
+        <div id="settingsPanel" hidden style="margin-top:24px;background:rgba(255,255,255,.04);border:1px solid var(--stroke);border-radius:12px;padding:20px">
+          <div id="settingsPanelTitle" style="font-size:18px;font-weight:700;margin-bottom:12px"></div>
+          <div id="settingsPanelBody"></div>
+          <div id="settingsPanelMsg" style="margin-top:12px;font-size:12px;color:var(--muted)"></div>
+          <button class="btn" id="settingsPanelSave" style="margin-top:10px">Save</button>
+          <button class="btn ghost" id="settingsPanelClose" style="margin-top:10px;margin-left:8px">Close</button>
+        </div>
       </div>
     </section>
 
@@ -817,17 +824,17 @@ $("sessionSearch").oninput = renderSessions;
 
 /* ═══════════════════════════ settings ═══════════════════════════ */
 const SETTINGS = [
-  {id:"chat", title:"Chat", desc:"Default model, temperature, max iterations, auto-approve"},
-  {id:"sessions", title:"Sessions", desc:"Chat history retention, session titles"},
-  {id:"files", title:"Files", desc:"Read/write/edit tool paths, sandbox rules"},
-  {id:"models", title:"Models", desc:"Provider catalog, default model, fallback chain"},
-  {id:"logs", title:"Logs", desc:"Run traces, tool call history, error log"},
+  {id:"chat", title:"Chat", desc:"Default model, max iterations, approval mode"},
+  {id:"sessions", title:"Sessions", desc:"Chat history retention"},
+  {id:"files", title:"Files", desc:"Read/write/edit tool paths"},
+  {id:"models", title:"Models", desc:"Provider catalog, default model"},
+  {id:"logs", title:"Logs", desc:"Run traces, tool call history"},
   {id:"cron", title:"Cron", desc:"Scheduled jobs, schedules, bots"},
-  {id:"skills", title:"Skills", desc:"Installed skills, skill drafts, Hermes/Claude Code import"},
-  {id:"plugins", title:"Plugins", desc:"External plugin registry, install from Hermes/Claude Code"},
-  {id:"mcp", title:"MCP", desc:"Model Context Protocol servers, connections"},
+  {id:"skills", title:"Skills", desc:"Installed skills, Hermes/Claude Code import"},
+  {id:"plugins", title:"Plugins", desc:"External plugin registry"},
+  {id:"mcp", title:"MCP", desc:"Model Context Protocol servers"},
   {id:"channels", title:"Channels", desc:"Bot messaging channels, groups"},
-  {id:"webhooks", title:"Webhooks", desc:"Incoming/outgoing webhook endpoints"},
+  {id:"webhooks", title:"Webhooks", desc:"Incoming/outgoing webhooks"},
   {id:"pairing", title:"Pairing", desc:"Multi-device pairing, linked devices"},
   {id:"profiles", title:"Profiles", desc:"Bot personas, SOUL.md, master prompts"},
   {id:"config", title:"Config", desc:"aisha.toml, environment variables"},
@@ -835,6 +842,7 @@ const SETTINGS = [
   {id:"system", title:"System", desc:"Version, build, diagnostics"},
   {id:"docs", title:"Documentation", desc:"User guide, API reference, changelog"},
 ];
+
 async function renderSettings(){
   try{
     const q = ($("settingsSearch").value||"").toLowerCase();
@@ -860,18 +868,129 @@ async function renderSettings(){
         </div>
       </div>`;
     ).join("");
+    $("settingsPanel").hidden = true;
   }catch(e){ toast("Settings failed", e.message, "err"); }
 }
+
 function openSetting(id){
-  toast("Opening "+id+" settings…","","ok");
-  // Individual setting panels are wired below as they are implemented
-  if(id==="keys"){ $("providers").scrollIntoView(); go("providers"); }
-  else if(id==="models"){ go("providers"); }
-  else if(id==="cron"){ go("cron"); }
-  else if(id==="skills"){ go("bots"); }
-  else if(id==="backbones"){ go("backbones"); }
-  else if(id==="changelog"||id==="docs"){ $("changelogBtn").onclick(); }
-  else{ toast(id+" settings panel — coming in next update","","ok"); }
+  $("settingsPanel").hidden = false;
+  $("settingsPanelTitle").textContent = id.charAt(0).toUpperCase()+id.slice(1)+" Settings";
+  $("settingsPanelBody").innerHTML = '<div style="color:var(--muted)">Loading…</div>';
+  $("settingsPanelMsg").textContent = "";
+  $("settingsPanelSave").onclick = ()=>saveSetting(id);
+  $("settingsPanelClose").onclick = ()=>{ $("settingsPanel").hidden = true; };
+
+  fetch("/api/settings/"+encodeURIComponent(id), {headers:withAuth({})})
+    .then(async r=>{
+      if(!r.ok){ throw new Error(r.status); }
+      return r.json();
+    })
+    .then(d=>renderSettingPanel(id, d.values||{}))
+    .catch(e=>{ $("settingsPanelBody").innerHTML = '<div style="color:var(--err)">Failed to load: '+e.message+'</div>'; });
+}
+
+function renderSettingPanel(id, values){
+  const b = $("settingsPanelBody");
+  let html = "";
+  if(id==="chat"){
+    html = `
+      <div style="display:grid;gap:12px">
+        <div>
+          <label style="font-size:12px;color:var(--muted)">Default model</label>
+          <input class="field" id="s_default_model" value="${esc(values.default_model||"")}" style="width:100%;margin-top:4px">
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted)">Max iterations</label>
+          <input class="field" id="s_max_iterations" type="number" value="${esc(values.max_iterations||"")}" style="width:120px;margin-top:4px">
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted)">Context window</label>
+          <input class="field" id="s_context_window" type="number" value="${esc(values.context_window||"")}" style="width:120px;margin-top:4px">
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted)">Approval mode</label>
+          <select class="field" id="s_approval_mode" style="width:100%;margin-top:4px">
+            <option value="dangerous" ${values.approval_mode==="dangerous"?"selected":""}>dangerous (prompt on write/shell)</option>
+            <option value="always" ${values.approval_mode==="always"?"selected":""}>always (prompt on every tool)</option>
+            <option value="never" ${values.approval_mode==="never"?"selected":""}>never (auto-approve all)</option>
+          </select>
+        </div>
+      </div>`;
+  }else if(id==="models"){
+    html = `
+      <div style="display:grid;gap:12px">
+        <div>
+          <label style="font-size:12px;color:var(--muted)">Default provider</label>
+          <input class="field" id="s_default_provider" value="${esc(values.default_provider||"")}" style="width:100%;margin-top:4px">
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted)">Default model</label>
+          <input class="field" id="s_default_model" value="${esc(values.default_model||"")}" style="width:100%;margin-top:4px">
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted)">Providers (${values.providers?values.providers.length:0})</label>
+          <div style="max-height:150px;overflow:auto;background:rgba(0,0,0,.2);border-radius:8px;padding:8px;font-size:12px;color:var(--muted);margin-top:4px">
+            ${(values.providers||[]).map(p=>`<div style="margin-bottom:6px"><b>${esc(p.id||p.name)}</b> — ${esc(p.name||"")} ${p.key_present?'<span style="color:#6d5efd">key set</span>':'<span style="color:var(--err)">no key</span>'}</div>`).join("")||"<div>none</div>"}
+          </div>
+        </div>
+      </div>`;
+  }else if(id==="pairing"){
+    html = `
+      <div style="display:grid;gap:12px">
+        <div>
+          <label style="font-size:12px;color:var(--muted)">Paired devices</label>
+          <div style="background:rgba(0,0,0,.2);border-radius:8px;padding:8px;font-size:12px;color:var(--muted);margin-top:4px">
+            ${(values.devices||0)} device(s) paired. Manage at ${values.pair_url||"/api/devices"}.
+          </div>
+        </div>
+      </div>`;
+  }else if(id==="system"){
+    html = `
+      <div style="display:grid;gap:12px">
+        <div><label style="font-size:12px;color:var(--muted)">Version</label><div style="font-family:var(--mono);margin-top:4px">${esc(values.version||"0.1.0")}</div></div>
+        <div><label style="font-size:12px;color:var(--muted)">Platform</label><div style="font-family:var(--mono);margin-top:4px">${esc(values.platform||"windows")}</div></div>
+      </div>`;
+  }else{
+    html = `<div style="color:var(--muted);padding:24px">Settings panel for <b>${esc(id)}</b> is not yet editable here. Use the CLI: <span style="font-family:var(--mono)">aisha ${id}</span>.</div>`;
+  }
+  b.innerHTML = html;
+}
+
+async function saveSetting(id){
+  const b = $("settingsPanelBody");
+  const btn = $("settingsPanelSave");
+  const old = btn.textContent;
+  btn.textContent = "Saving…";
+  btn.disabled = true;
+  const payload = {};
+  if(id==="chat"){
+    payload.default_model = $("s_default_model").value;
+    payload.max_iterations = parseInt($("s_max_iterations").value)||40;
+    payload.context_window = parseInt($("s_context_window").value)||64000;
+    payload.approval_mode = $("s_approval_mode").value;
+  }else if(id==="models"){
+    payload.default_provider = $("s_default_provider").value;
+    payload.default_model = $("s_default_model").value;
+  }else{
+    $("settingsPanelMsg").textContent = "Save not implemented for "+id;
+    btn.textContent = old; btn.disabled = false;
+    return;
+  }
+  try{
+    const r = await fetch("/api/settings/"+encodeURIComponent(id), {
+      method:"POST", headers:withAuth({"Content-Type":"application/json"}), body:JSON.stringify(payload)
+    });
+    const d = await r.json();
+    if(!r.ok){ throw new Error(d.error||r.status); }
+    $("settingsPanelMsg").textContent = "Saved.";
+    $("settingsPanelMsg").style.color = "var(--ok)";
+    setTimeout(()=>{ $("settingsPanelMsg").textContent = ""; }, 2000);
+  }catch(e){
+    $("settingsPanelMsg").textContent = "Save failed: "+e.message;
+    $("settingsPanelMsg").style.color = "var(--err)";
+  }finally{
+    btn.textContent = old; btn.disabled = false;
+  }
 }
 $("refreshSettings").onclick = renderSettings;
 $("settingsSearch").oninput = renderSettings;
