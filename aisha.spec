@@ -6,7 +6,7 @@ import sys
 block_cipher = None
 
 a = Analysis(
-    ['src/aisha/__main__.py'],
+    ['pyi_entry.py'],
     pathex=['E:\\4. DEVELOPMENT\\3. Unpublished\\AISHA'],
     binaries=[],
     datas=[
