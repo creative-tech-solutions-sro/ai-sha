@@ -1200,6 +1200,33 @@ class WebUIServer:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
 
+    def ep_apps_list(self) -> dict[str, Any]:
+        """List generated interactive apps in .aisha/apps/."""
+        from pathlib import Path
+
+        app_dir = self.app.config.root / ".aisha" / "apps"
+        apps = []
+        if app_dir.is_dir():
+            for p in sorted(app_dir.glob("*.html")):
+                apps.append({
+                    "name": p.stem,
+                    "path": str(p),
+                    "url": f"/.aisha/apps/{p.name}",
+                })
+        return {"apps": apps}
+
+    def ep_app_get(self, name: str) -> dict[str, Any]:
+        """Return the HTML content of a generated app."""
+        from pathlib import Path
+
+        app_dir = self.app.config.root / ".aisha" / "apps"
+        # only allow safe filenames
+        safe = "".join(c if c.isalnum() or c in "-_. " else "" for c in name)
+        p = app_dir / safe
+        if not p.is_file() or p.suffix != ".html":
+            raise ValueError(f"app '{name}' not found")
+        return {"name": p.stem, "html": p.read_text(encoding="utf-8")}
+
     # -- git workflow ------------------------------------------------------
     def ep_git_status(self) -> dict[str, Any]:
         from .core.observability import inspect_git_state
@@ -1584,6 +1611,13 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json(uiserver.ep_mcp_servers())
                 if url.path == "/api/mcp/tools":
                     return self._json(uiserver.ep_mcp_tools())
+                if url.path == "/api/apps":
+                    return self._json(uiserver.ep_apps_list())
+                if url.path.startswith("/api/apps/"):
+                    parts = url.path.strip("/").split("/")
+                    if len(parts) == 2:
+                        return self._json(uiserver.ep_app_get(parts[1]))
+                    self._json({"error": "not found"}, 404)
                 if url.path.startswith("/api/session/"):
                     parts = url.path.strip("/").split("/")
                     # /api/session/<id>/history

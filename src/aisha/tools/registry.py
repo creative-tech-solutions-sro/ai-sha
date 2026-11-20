@@ -203,7 +203,7 @@ def load_builtin_tools() -> ToolRegistry:
     if not _modules_loaded:
         from . import (  # noqa: F401 — import side effect = registration
             shell, files, search, web, skill_tool, bots, cron_tool,
-            mcp_tool,
+            mcp_tool, app_gen,
         )
         _modules_loaded = True
     return REGISTRY
