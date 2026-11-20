@@ -20,3 +20,6 @@ venv/
 # Editors
 .vscode/
 .idea/
+
+# Android SDK
+android-sdk/
