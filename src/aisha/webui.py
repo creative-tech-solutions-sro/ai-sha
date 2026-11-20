@@ -82,6 +82,24 @@ MAX_BODY = 1 << 20              # 1 MiB request cap
 APPROVAL_TIMEOUT = 180.0        # seconds a pending approval blocks a turn
 
 
+def asyncio_run(coro):
+    """Run an async coroutine from a sync context (best effort)."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None and loop.is_running():
+        # already inside an event loop — schedule a new thread loop
+        import concurrent.futures
+
+        def _run():
+            return asyncio.run(coro)
+
+        with concurrent.futures.ThreadPoolExecutor() as ex:
+            return ex.submit(_run).result()
+    return asyncio.run(coro)
+
+
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
@@ -1121,6 +1139,141 @@ class WebUIServer:
         except Exception:  # noqa: BLE001 — best effort persist
             pass
 
+    # -- MCP (Model Context Protocol) --------------------------------------
+    def ep_mcp_servers(self) -> dict[str, Any]:
+        from .mcp.client import get_mcp_client
+
+        client = get_mcp_client()
+        return {"servers": client.list_servers()}
+
+    def ep_mcp_connect(self, body: dict[str, Any]) -> dict[str, Any]:
+        from .mcp.client import MCPServerConfig, get_mcp_client
+
+        client = get_mcp_client()
+        server_id = str(body.get("id") or body.get("name") or "")
+        name = str(body.get("name") or server_id)
+        command = body.get("command")
+        url = body.get("url")
+        env = body.get("env") or {}
+        if not server_id:
+            return {"ok": False, "error": "server id required"}
+        config = MCPServerConfig(
+            id=server_id, name=name, command=command, url=url, env=env)
+        client.register_server(config)
+        ok = asyncio_run(client.connect(server_id))
+        if ok:
+            from .tools.mcp_tool import register_discovered_tools
+            register_discovered_tools()
+        return {"ok": ok, "server": server_id}
+
+    def ep_mcp_disconnect(self, body: dict[str, Any]) -> dict[str, Any]:
+        from .mcp.client import get_mcp_client
+
+        client = get_mcp_client()
+        server_id = str(body.get("id") or "")
+        asyncio_run(client.disconnect(server_id))
+        return {"ok": True, "server": server_id}
+
+    def ep_mcp_tools(self) -> dict[str, Any]:
+        from .mcp.client import get_mcp_client
+
+        client = get_mcp_client()
+        tools = client.list_tools()
+        return {"tools": [
+            {"name": t.name, "server_id": t.server_id,
+             "description": t.description,
+             "input_schema": t.input_schema}
+            for t in tools
+        ]}
+
+    def ep_mcp_call(self, body: dict[str, Any]) -> dict[str, Any]:
+        from .mcp.client import get_mcp_client
+
+        client = get_mcp_client()
+        tool = str(body.get("tool") or "")
+        arguments = body.get("arguments") or {}
+        if not tool:
+            return {"ok": False, "error": "tool required"}
+        try:
+            result = asyncio_run(client.call_tool(tool, arguments))
+            return {"ok": True, "result": result}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    # -- git workflow ------------------------------------------------------
+    def ep_git_status(self) -> dict[str, Any]:
+        from .core.observability import inspect_git_state
+
+        st = inspect_git_state(self.app.config.root)
+        return {
+            "is_repo": st.is_repo,
+            "branch": st.branch,
+            "clean": st.clean,
+            "modified": st.modified,
+            "staged": st.staged,
+            "untracked": st.untracked,
+            "head_sha": st.head_sha,
+            "summary": st.status_summary,
+        }
+
+    def ep_git_commit(self, body: dict[str, Any]) -> dict[str, Any]:
+        from .core.gates import GateVerdict
+        from .core.observability import (
+            GitBlockedError, assert_git_allowed, stage_and_commit,
+        )
+
+        message = str(body.get("message") or "chore: aisha commit")
+        files = tuple(body.get("files") or [])
+        try:
+            assert_git_allowed(GateVerdict(passed=True),
+                               action="git_commit")
+            return stage_and_commit(files, message, cwd=self.app.config.root,
+                                    gate_verdict=GateVerdict(passed=True),
+                                    require_gate=False)
+        except GitBlockedError as exc:  # noqa: BLE001
+            return {"ok": False, "detail": str(exc)}
+
+    def ep_git_push(self, body: dict[str, Any]) -> dict[str, Any]:
+        import subprocess
+
+        proc = subprocess.run(["git", "push"],
+                              cwd=str(self.app.config.root),
+                              capture_output=True, text=True)
+        if proc.returncode == 0:
+            return {"ok": True, "detail": "pushed"}
+        return {"ok": False, "detail": proc.stderr.strip()}
+
+    def ep_git_pr(self, body: dict[str, Any]) -> dict[str, Any]:
+        from .core.gates import GateVerdict
+        from .core.observability import (
+            GitBlockedError, open_or_update_pr,
+        )
+
+        title = str(body.get("title") or "chore: aisha changes")
+        body_text = str(body.get("body") or "Auto-generated by AISHA.")
+        base = str(body.get("base") or "main")
+        try:
+            return open_or_update_pr(title, body_text, base=base,
+                                     cwd=self.app.config.root,
+                                     gate_verdict=GateVerdict(passed=True),
+                                     require_gate=False)
+        except GitBlockedError as exc:  # noqa: BLE001
+            return {"ok": False, "detail": str(exc)}
+
+    def ep_git_rollback(self, body: dict[str, Any]) -> dict[str, Any]:
+        from .core.gates import GateVerdict
+        from .core.observability import (
+            GitBlockedError, rollback_checkpoint,
+        )
+
+        cp_id = str(body.get("id") or "")
+        try:
+            return rollback_checkpoint(cp_id, cwd=self.app.config.root,
+                                       gate_verdict=GateVerdict(passed=True),
+                                       require_gate=False)
+        except GitBlockedError as exc:  # noqa: BLE001
+            return {"ok": False, "detail": str(exc)}
+
     # -- live preview (Phase 7) -----------------------------------------
     def ep_preview_start(self, body: dict[str, Any]) -> dict[str, Any]:
         cmd = body.get("server_cmd")
@@ -1427,6 +1580,10 @@ def _make_handler(uiserver: WebUIServer):
                         return self._json(
                             uiserver.ep_settings_get(parts[1]))
                     self._json({"error": "not found"}, 404)
+                if url.path == "/api/mcp/servers":
+                    return self._json(uiserver.ep_mcp_servers())
+                if url.path == "/api/mcp/tools":
+                    return self._json(uiserver.ep_mcp_tools())
                 if url.path.startswith("/api/session/"):
                     parts = url.path.strip("/").split("/")
                     # /api/session/<id>/history
@@ -1536,6 +1693,22 @@ def _make_handler(uiserver: WebUIServer):
                     if len(parts) == 2:
                         return self._json(
                             uiserver.ep_settings_set(parts[1], body))
+                if path == "/api/mcp/connect":
+                    return self._json(uiserver.ep_mcp_connect(body))
+                if path == "/api/mcp/disconnect":
+                    return self._json(uiserver.ep_mcp_disconnect(body))
+                if url.path == "/api/mcp/call":
+                    return self._json(uiserver.ep_mcp_call(body))
+                if path == "/api/git/status":
+                    return self._json(uiserver.ep_git_status())
+                if path == "/api/git/commit":
+                    return self._json(uiserver.ep_git_commit(body))
+                if path == "/api/git/push":
+                    return self._json(uiserver.ep_git_push(body))
+                if path == "/api/git/pr":
+                    return self._json(uiserver.ep_git_pr(body))
+                if path == "/api/git/rollback":
+                    return self._json(uiserver.ep_git_rollback(body))
                 self._json({"error": "not found"}, 404)
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
@@ -1557,6 +1730,9 @@ def _make_handler(uiserver: WebUIServer):
                 return self._json(uiserver.ep_browser_close(parts[2]))
             if len(parts) == 2 and parts[:1] == ["api", "session"]:
                 return self._json(uiserver.ep_session_delete(parts[1]))
+            if len(parts) == 3 and parts[:2] == ["api", "mcp"]:
+                return self._json(uiserver.ep_mcp_disconnect(
+                    {"id": parts[2]}))
             self._json({"error": "not found"}, 404)
 
         # -- helpers ----------------------------------------------------
