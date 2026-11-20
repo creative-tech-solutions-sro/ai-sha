@@ -1597,6 +1597,18 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json(uiserver.ep_tts_voices())
                 if url.path == "/api/changelog":
                     return self._json(uiserver.ep_changelog())
+                if url.path.startswith("/asha_logo.png"):
+                    index = ASSETS / "asha_logo.png"
+                    if not index.is_file():
+                        return self._json({"error": "asset missing"}, 404)
+                    data = index.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "max-age=31536000")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 if url.path == "/api/sessions":
                     return self._json(uiserver.ep_sessions())
                 if url.path == "/api/settings":
