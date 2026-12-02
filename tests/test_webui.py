@@ -1,4 +1,4 @@
-"""Desktop client API tests — a FakeApp shaped like cli.App behind WebUIServer.
+﻿"""Desktop client API tests â€” a FakeApp shaped like cli.App behind WebUIServer.
 
 These exercise the HTTP/SSE surface (state, chat stream, cron, history,
 static UI) without needing a live LLM or API keys.
@@ -29,7 +29,7 @@ from aisha.webui import WebUIServer
 
 
 class FakeLoop:
-    """Mimics AgentLoop.run — yields canned events, records the call."""
+    """Mimics AgentLoop.run â€” yields canned events, records the call."""
 
     def __init__(self) -> None:
         self.last_kwargs: dict[str, Any] | None = None
@@ -46,7 +46,7 @@ class FakeLoop:
 
 
 class FakeManager:
-    """Mimics BotManager — loads real bot dirs from disk, records run_turn."""
+    """Mimics BotManager â€” loads real bot dirs from disk, records run_turn."""
 
     def __init__(self, cfg=None) -> None:
         self.cfg = cfg
@@ -602,3 +602,115 @@ def test_chat_expands_file_ref(base: str, server: WebUIServer) -> None:
 
 
 
+
+# ---------------------------------------------------------------------------
+# memory (ChromaDB) + harness connect / agent sync endpoints
+# ---------------------------------------------------------------------------
+
+from aisha.core.vector_memory import chroma_status as _cstat  # noqa: E402
+
+_HAS_CHROMA = _cstat()[0]
+
+
+def test_settings_memory_category(base: str) -> None:
+    r = httpx.get(base + "/api/settings", timeout=15)
+    assert r.status_code == 200
+    cats = r.json()["categories"]
+    assert "memory" in cats
+    m = cats["memory"]
+    for key in ("chroma_installed", "chroma_version", "enabled", "path",
+                "count", "install", "harness", "harness_connected"):
+        assert key in m, key
+
+
+def test_memory_install_endpoint(base: str) -> None:
+    if not _HAS_CHROMA:
+        import pytest as _p
+        _p.skip("chromadb not installed")
+    r = httpx.post(base + "/api/memory/install", timeout=15, json={})
+    assert r.status_code == 200
+    d = r.json()
+    assert d.get("already") is True and d.get("installed") is True
+
+
+def test_backbone_connect_and_agent_sync(base: str, cfg, tmp_path) -> None:
+    from test_vector_memory import make_harness
+
+    root = make_harness(tmp_path / "hermes")
+    r = httpx.post(base + "/api/backbone/connect", timeout=30,
+                   json={"id": "hermes", "path": str(root)})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["ok"] and d["agents"] == 2
+    assert "coder" in d["names"]
+    # persisted to aisha.toml
+    assert "[harness]" in (cfg.root / "aisha.toml").read_text(encoding="utf-8")
+
+    r2 = httpx.get(base + "/api/harness/agents", timeout=15)
+    assert r2.status_code == 200
+    agents = r2.json()["agents"]
+    assert len(agents) == 2
+    assert all(not a["synced"] for a in agents)
+
+    r3 = httpx.post(base + "/api/agents/sync", timeout=30,
+                    json={"harness": "hermes"})
+    assert r3.status_code == 200, r3.text
+    d3 = r3.json()
+    assert d3["count"] == 2, d3
+
+    r4 = httpx.get(base + "/api/state", timeout=15)
+    bots = {b["name"]: b for b in r4.json()["bots"]}
+    assert "coder" in bots and "scout" in bots
+    assert bots["coder"].get("source") == "harness:hermes"
+    # soul + skills + memory were copied onto disk
+    bot_dir = cfg.resolve(cfg.bots_dir) / "coder"
+    assert (bot_dir / "SOUL.md").is_file()
+    assert (bot_dir / "skills" / "grep-fast" / "SKILL.md").is_file()
+    assert (bot_dir / "memory" / "notes.md").is_file()
+
+    # second sync: nothing new imported (existing harness bots re-sync)
+    r5 = httpx.post(base + "/api/agents/sync", timeout=30,
+                    json={"harness": "hermes", "names": ["coder"]})
+    assert r5.status_code == 200
+
+
+@pytest.mark.skipif(not _HAS_CHROMA, reason="chromadb not installed")
+def test_memory_sync_and_search(base: str) -> None:
+    r = httpx.post(base + "/api/memory/sync", timeout=120, json={})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["ok"] and "added" in d and "total" in d
+
+    r2 = httpx.post(base + "/api/memory/search", timeout=60,
+                    json={"query": "tabs over spaces", "k": 3})
+    assert r2.status_code == 200
+    assert "results" in r2.json()
+
+    r3 = httpx.post(base + "/api/memory/search", timeout=30, json={})
+    assert r3.status_code == 400
+
+
+def test_settings_save_roundtrip(base: str) -> None:
+    r = httpx.post(base + "/api/settings/chat", timeout=15,
+                   json={"max_iterations": 12})
+    assert r.status_code == 200, r.text
+    assert "max_iterations" in r.json()["updated"]
+    r2 = httpx.get(base + "/api/settings/chat", timeout=15)
+    assert r2.json()["values"]["max_iterations"] == 12
+
+
+def test_settings_memory_save(base: str, cfg) -> None:
+    r = httpx.post(base + "/api/settings/memory", timeout=15,
+                   json={"enabled": True, "path": ""})
+    assert r.status_code == 200, r.text
+    assert "enabled" in r.json()["updated"]
+    text = (cfg.root / "aisha.toml").read_text(encoding="utf-8")
+    assert "[vector]" in text and "enabled = true" in text
+    r2 = httpx.get(base + "/api/settings/memory", timeout=15)
+    assert r2.json()["values"]["enabled"] is True
+
+
+def test_settings_readonly_category_400(base: str) -> None:
+    r = httpx.post(base + "/api/settings/sessions", timeout=15, json={"x": 1})
+    assert r.status_code == 400
+    assert "read-only" in r.json()["error"]

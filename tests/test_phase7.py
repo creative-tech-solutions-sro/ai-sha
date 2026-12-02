@@ -177,13 +177,20 @@ def test_attach_browser_engine_unknown_mode() -> None:
 
 def test_inspect_element_no_page() -> None:
     eng = BrowserEngine()
-    # create a session without launching a page (sandbox launch may fail
-    # without a browser binary); inspect_element should return error gracefully
-    session = eng.attach_browser_engine(mode="sandbox",
-                                        allowlist=("example.com",))
-    res = eng.inspect_element(session.id, "body")
-    # either has element data or an error — never raises
-    assert "error" in res or "selector" in res
+    try:
+        # create a session without launching a page (sandbox launch may fail
+        # without a browser binary); inspect_element should return error
+        # gracefully
+        session = eng.attach_browser_engine(mode="sandbox",
+                                            allowlist=("example.com",))
+        res = eng.inspect_element(session.id, "body")
+        # either has element data or an error — never raises
+        assert "error" in res or "selector" in res
+    finally:
+        # Playwright's sync driver parks a *running* asyncio loop on this
+        # thread; without close_all() every later asyncio.run() in the
+        # session fails with "cannot be called from a running event loop".
+        eng.close_all()
 
 
 def test_page_inspection_dataclass() -> None:

@@ -47,6 +47,9 @@ class BotConfig:
     max_hops: int = 4
     max_parallel: int = 3
 
+    # provenance: "" = local, "harness:<id>" = synced from an external harness
+    source: str = ""
+
     enabled: bool = True
 
     # ------------------------------------------------------------------
@@ -89,6 +92,7 @@ def load_bot(bot_dir: Path) -> BotConfig | None:
         allow_delegation=bool(msg.get("allow_delegation", True)),
         max_hops=int(msg.get("max_hops", 4)),
         max_parallel=int(msg.get("max_parallel", 3)),
+        source=str(b.get("source") or ""),
         enabled=bool(b.get("enabled", True)),
     )
 

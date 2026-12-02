@@ -2,12 +2,14 @@
 # Precedence: defaults < ~/.aisha/aisha.toml < ./aisha.toml < env
 
 [core]
-default_provider = "nvidia_nim"          # free API key: https://build.nvidia.com
-default_model    = "nvidia/nemotron-3-ultra-550b-a55b"
-max_iterations   = 40
-context_window   = 64000
-compression_threshold = 0.80
-
+default_provider = "nvidia_nim"
+default_model = "nvidia/nemotron-3-ultra-550b-a55b"
+max_iterations = 40
+context_window = 64000
+compression_threshold = 0.8
+fallback = []
+master_prompt = ""
+approval_mode = "dangerous"
 [paths]
 bots    = "bots"
 skills  = "skills"
@@ -34,7 +36,7 @@ enabled = true
 port = 4097                              # AISHA spawns `opencode serve` here
 
 [backbones.hermes]
-enabled = false                          # enable once the hermes CLI is installed
+enabled = true                          # enable once the hermes CLI is installed
 # command = ["hermes"]
 # [backbones.hermes.options]
 # args_template = ["--prompt", "{prompt}"]
@@ -49,8 +51,15 @@ enabled = true
 # default_model = "nvidia/nemotron-3-ultra-550b-a55b"
 
 [providers.ollama]
-enabled = false                          # enable for local models (no key)
+enabled = true                          # enable for local models (no key)
 
 # ── Extra environment for subprocesses / providers ──────────────────────
 [env]
 # OLLAMA_BASE_URL = "http://localhost:11434/v1"
+[harness]
+hermes = "C:\\Users\\almos\\AppData\\Local\\hermes"
+[logs]
+level = "info"
+[vector]
+enabled = true
+path = ""

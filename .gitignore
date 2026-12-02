@@ -23,3 +23,42 @@ venv/
 
 # Android SDK
 android-sdk/
+android/.gradle/
+
+# Build artifacts (PyInstaller output — rebuilt by CI)
+releases/
+*.spec.bak
+
+# Local scratch / debug leftovers
+_script_*.js
+_served*.js
+_served*.html
+bisect.js
+check_*.py
+check_*.js
+extract_*.py
+findline.js
+firstbad.js
+lines_err.js
+prefix.js
+show.js
+state.js
+state.py
+test_calc.py
+testfix*.js
+vk.js
+vmscript.js
+window.js
+add_dash.py
+api_snippet.txt
+v_settings_output.txt
+pyfile.txt
+script_env.txt
+*.log
+build_releases.py
+test_gui_exe.py
+dbg_exe.py
+
+# Runtime artifacts
+mcp.json
+bots/hermes/

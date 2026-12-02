@@ -60,6 +60,9 @@ class AishaConfig:
     context_window: int = 64_000
     compression_threshold: float = 0.80
     fallback: list[str] = field(default_factory=list)  # failover model refs
+    # global master prompt — when set, overrides the built-in identity
+    # (DEFAULT_IDENTITY) and every bot's SOUL.md for all runs
+    master_prompt: str = ""
 
     # paths
     bots_dir: Path = Path("bots")
@@ -72,6 +75,13 @@ class AishaConfig:
     backbones: dict[str, BackboneConfig] = field(default_factory=dict)
     router: dict[str, str] = field(default_factory=dict)  # task-type -> backbone
     env: dict[str, str] = field(default_factory=dict)     # extra env to set
+
+    # vector memory (ChromaDB) — [vector] table
+    vector_enabled: bool = False
+    vector_path: Path | None = None            # default: <data_dir>/chroma
+
+    # connected external harnesses — [harness] table (id -> install root)
+    harness: dict[str, str] = field(default_factory=dict)
 
     # ------------------------------------------------------------------
     def resolve(self, p: Path) -> Path:
@@ -95,6 +105,7 @@ _DEFAULTS: dict[str, Any] = {
         "context_window": 64_000,
         "compression_threshold": 0.80,
         "fallback": [],
+        "master_prompt": "",
     },
     "paths": {
         "bots": "bots",
@@ -112,6 +123,8 @@ _DEFAULTS: dict[str, Any] = {
     },
     "backbones": {},
     "providers": {},
+    "vector": {"enabled": False, "path": ""},
+    "harness": {},
 }
 
 
@@ -247,6 +260,12 @@ def load_config(root: Path | None = None) -> AishaConfig:
         if isinstance(bcfg, dict)
     }
 
+    vector = data.get("vector") or {}
+    harness = {
+        str(k): str(v) for k, v in (data.get("harness") or {}).items()
+        if str(v).strip()
+    }
+
     data_dir = Path(data.get("data_dir", str(home / "data"))).expanduser()
 
     cfg = AishaConfig(
@@ -259,6 +278,7 @@ def load_config(root: Path | None = None) -> AishaConfig:
         context_window=int(core.get("context_window", 64_000)),
         compression_threshold=float(core.get("compression_threshold", 0.80)),
         fallback=[str(x) for x in (core.get("fallback") or []) if str(x).strip()],
+        master_prompt=str(core.get("master_prompt", "") or ""),
         bots_dir=Path(paths.get("bots", "bots")),
         skills_dir=Path(paths.get("skills", "skills")),
         memory_shared_dir=Path(paths.get("memory_shared", "memory/shared")),
@@ -267,6 +287,10 @@ def load_config(root: Path | None = None) -> AishaConfig:
         backbones=backbones,
         router={str(k): str(v) for k, v in (data.get("router") or {}).items()},
         env={str(k): str(v) for k, v in (data.get("env") or {}).items()},
+        vector_enabled=bool(vector.get("enabled", False)),
+        vector_path=(Path(str(vector["path"])).expanduser()
+                     if str(vector.get("path") or "").strip() else None),
+        harness=harness,
     )
     # provider keys/secrets: ~/.aisha/.env then <root>/.env (real env wins)
     for env_file in (home / ".env", root / ".env"):

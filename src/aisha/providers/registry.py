@@ -25,6 +25,9 @@ class ModelInfo:
     context: int = 64_000
     free: bool = False
     tools: bool = True
+    discovered: bool = False   # found on a running local runtime
+    installed: bool = True     # False = catalog entry not present locally
+    meta: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -131,6 +134,86 @@ class ProviderRegistry:
     def enabled(self) -> list[ProviderInfo]:
         return [p for p in self.providers.values() if p.enabled]
 
+    # ------------------------------------------------------------------
+    # local runtime discovery
+    # ------------------------------------------------------------------
+    def discover_local(self, timeout: float = 3.0) -> dict[str, Any]:
+        """Probe every local runtime and merge what it has into the catalog.
+
+        Discovered models are prepended to the provider's model list and
+        flagged with ``discovered=True``. Catalog entries that are *not*
+        installed locally stay available but are flagged ``installed=False``
+        so the UI can group them separately.
+
+        Returns a summary dict keyed by provider id.
+        """
+        from .discovery import discover
+
+        summary: dict[str, Any] = {}
+        for pid, provider in self.providers.items():
+            if not provider.local:
+                continue
+            res = discover(pid, timeout, _runtime_root(provider.effective_base_url))
+            summary[pid] = res.as_dict()
+            if not res.running:
+                continue
+
+            found = {m.id: m for m in res.models}
+            merged: list[ModelInfo] = []
+            seen: set[str] = set()
+            # 1) discovered models first (real context, real metadata)
+            for mid, dm in found.items():
+                seen.add(mid)
+                merged.append(ModelInfo(
+                    id=mid,
+                    name=dm.id,
+                    context=dm.context,
+                    free=True,
+                    tools=True,
+                    discovered=True,
+                    installed=True,
+                    meta={
+                        "size_bytes": dm.size_bytes,
+                        "family": dm.family,
+                        "params": dm.params,
+                        "quantization": dm.quantization,
+                    },
+                ))
+            # 2) catalog entries that are not installed locally
+            for m in provider.models:
+                if m.id in seen:
+                    continue
+                merged.append(ModelInfo(
+                    id=m.id, name=m.name, context=m.context, free=m.free,
+                    tools=m.tools, discovered=False, installed=False,
+                    meta=dict(m.meta),
+                ))
+            provider.models = merged
+        return summary
+
+    def discovered_models(self, provider_id: str) -> list[ModelInfo]:
+        """Models actually found on a local runtime (empty if not probed)."""
+        p = self.providers.get(provider_id)
+        if p is None:
+            return []
+        return [m for m in p.models if m.discovered]
+
+    def local_status(self) -> dict[str, Any]:
+        """Summary of local runtimes for the UI (no network calls)."""
+        out = {}
+        for pid, p in self.providers.items():
+            if not p.local:
+                continue
+            disc = [m for m in p.models if m.discovered]
+            out[pid] = {
+                "id": pid,
+                "name": p.name,
+                "discovered": len(disc),
+                "total": len(p.models),
+                "probed": bool(disc),
+            }
+        return out
+
     def free_models(self) -> list[tuple[ProviderInfo, ModelInfo]]:
         out = []
         for p in self.enabled():
@@ -201,6 +284,20 @@ class ProviderRegistry:
                 f"Set {env} (get one at {resolved.provider.key_url or 'the provider website'})"
             )
         return key or "local"
+
+
+def _runtime_root(base_url: str) -> str:
+    """Strip the OpenAI-compat suffix from a provider base URL.
+
+    ``http://localhost:11434/v1`` → ``http://localhost:11434`` so the native
+    runtime endpoints (``/api/tags``) are reachable.
+    """
+    url = (base_url or "").strip().rstrip("/")
+    # longest suffix first — "/openai/v1" must be tried before "/v1"
+    for suffix in ("/openai/v1", "/api/v1", "/v1"):
+        if url.endswith(suffix):
+            return url[: -len(suffix)]
+    return url
 
 
 def _find_model(provider: ProviderInfo, model_id: str) -> ModelInfo | None:

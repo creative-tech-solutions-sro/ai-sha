@@ -1,30 +1,25 @@
 [bot]
-name        = "coder"
-display     = "Coder"
+name = "coder"
+display = "Coder"
 description = "Writes, reviews, refactors and debugs code; runs builds and tests."
 master_prompt = "SOUL.md"
 
 [model]
 provider = "nvidia_nim"
-model    = "nvidia/nemotron-3-ultra-550b-a55b"
-fallback = [
-  "openrouter:deepseek/deepseek-chat-v3-0324:free",
-  "nvidia_nim:openai/gpt-oss-20b",
-]
+model = "nvidia/nemotron-3-ultra-550b-a55b"
+fallback = ["openrouter:deepseek/deepseek-chat-v3-0324:free", "nvidia_nim:openai/gpt-oss-20b"]
 
 [skills]
 global = ["web-research"]
 
 [tools]
-allow = ["shell", "read_file", "write_file", "edit_file", "glob", "grep",
-         "web_fetch", "web_search", "skill", "bots_list", "send_message",
-         "delegate", "propose_skill"]
+allow = ["shell", "read_file", "write_file", "edit_file", "glob", "grep", "web_fetch", "web_search", "skill", "bots_list", "send_message", "delegate", "propose_skill"]
 
 [memory]
 scope = "bot"
 
 [messaging]
-allow_from       = ["coordinator", "user"]
+allow_from = ["coordinator", "user"]
 allow_delegation = true
-max_hops         = 3
-max_parallel     = 2
+max_hops = 4
+max_parallel = 2

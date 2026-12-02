@@ -112,7 +112,7 @@ class Scheduler:
 
     # ------------------------------------------------------------------
     def add(self, bot: str, schedule: str, prompt: str,
-            deliver_to: str = "cli") -> dict:
+            deliver_to: str = "cli", model: str = "") -> dict:
         nxt = next_run(schedule)
         if nxt is None and not _EVERY_RE.match(schedule.strip()):
             raise ValueError(
@@ -120,8 +120,41 @@ class Scheduler:
                 f"'every N hours', or 5-field cron like '0 7 * * 1-5')")
         jid = self.db.add_job(bot=bot, schedule=schedule, prompt=prompt,
                               deliver_to=deliver_to or "cli",
-                              next_run=nxt.isoformat(timespec="minutes") if nxt else None)
+                              next_run=nxt.isoformat(timespec="minutes") if nxt else None,
+                              model=model or "")
         return self.get(jid)
+
+    def set_model(self, job_id: str, model: str) -> dict:
+        """Set the model-routing spec for a job.
+
+        The stored value is one of:
+
+        ``""``                 → auto: pick by the task-size heuristic
+        ``"small"/"medium"/"large"`` → force that size tier
+        ``"provider:model"``  → manual pin (always wins)
+        """
+        self.db.set_job_model(job_id, (model or "").strip())
+        return self.get(job_id)
+
+    def resolve_model(self, job: dict) -> str:
+        """Resolve the model a job should use.
+
+        Priority: a manually pinned model → a forced size tier → auto
+        routing by the task-size heuristic.
+        """
+        from ..core.model_router import SIZES, pick_model
+        spec = (job.get("model") or "").strip()
+        if spec and spec not in SIZES:
+            return spec                      # manual pin wins
+        available = []
+        try:
+            for p, m in self.manager.providers.list_models():
+                available.append(f"{p.id}:{m.id}")
+        except Exception:  # noqa: BLE001
+            available = []
+        mode = spec if spec in SIZES else "auto"
+        return pick_model(job.get("prompt", ""), mode=mode,
+                          manual="", available=available)
 
     def get(self, job_id: str) -> dict:
         for j in self.db.list_jobs():
@@ -159,11 +192,23 @@ class Scheduler:
 
     async def run_job(self, job: dict) -> str:
         thread = f"cron:{job['id']}"
-        text, err = await self.manager._collect(  # noqa: SLF001 — internal API
-            job["bot"], job["prompt"], thread=thread, interactive=False)
+        model_ref = self.resolve_model(job)
+        try:
+            text, err = await self.manager._collect(  # noqa: SLF001 — internal API
+                job["bot"], job["prompt"], thread=thread, interactive=False,
+                model_ref=model_ref or None)
+        except TypeError:
+            # older manager signature without model_ref
+            text, err = await self.manager._collect(  # noqa: SLF001
+                job["bot"], job["prompt"], thread=thread, interactive=False)
         if err and not text:
             text = f"[cron job error] {err}"
         text = text[:_DELIVER_LIMIT]
+        try:
+            self.db.mark_job_result(job["id"], "failed" if err else "ok",
+                                    text[:2000])
+        except Exception:  # noqa: BLE001
+            pass
         if self.on_result:
             await self.on_result(job, text)
         return text

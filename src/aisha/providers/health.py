@@ -3,11 +3,49 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 
 from .client import LLMClient
 from .registry import ProviderError, ProviderRegistry
+
+# ---------------------------------------------------------------------------
+# local-runtime auto-detect (Ollama)
+# ---------------------------------------------------------------------------
+
+OLLAMA_TAGS_URL = "http://localhost:11434/api/tags"
+
+
+def probe_ollama(timeout: float = 2.0) -> dict:
+    """Detect a running Ollama instance without any LLM call.
+
+    Returns {running, url, models: [name…], error}. Uses the stdlib so it
+    works even when httpx/openai clients are mid-setup.
+    """
+    try:
+        req = urllib.request.Request(OLLAMA_TAGS_URL, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+        names = [str(m.get("name", "")) for m in (data.get("models") or [])
+                 if isinstance(m, dict)]
+        return {"running": True, "url": OLLAMA_TAGS_URL,
+                "models": [n for n in names if n], "error": ""}
+    except urllib.error.URLError as exc:
+        return {"running": False, "url": OLLAMA_TAGS_URL, "models": [],
+                "error": str(getattr(exc, "reason", exc))[:200]}
+    except Exception as exc:  # noqa: BLE001 — anything else = not running
+        return {"running": False, "url": OLLAMA_TAGS_URL, "models": [],
+                "error": f"{type(exc).__name__}: {exc}"[:200]}
+
+
+def detect_local(provider_id: str) -> dict | None:
+    """Auto-detect probe for known local providers (None = no probe)."""
+    if provider_id == "ollama":
+        return probe_ollama()
+    return None
 
 
 @dataclass
@@ -53,6 +91,15 @@ async def test_provider(
                             error=f"missing {info.api_key_env} "
                                   f"(get key: {info.key_url})",
                             key_present=False, free=model.free)
+
+    # local providers: auto-detect first so a stopped daemon reads clearly
+    detect = detect_local(provider_id)
+    if detect is not None and not detect["running"]:
+        return HealthResult(
+            provider_id, info.name, model.id, ok=False,
+            error=f"{provider_id} not running — start it "
+                  f"(e.g. `ollama serve`) [{detect['error']}]",
+            key_present=True, free=model.free)
 
     try:
         resolved = registry.resolve(f"{provider_id}:{model.id}")

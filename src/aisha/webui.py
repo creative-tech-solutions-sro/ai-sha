@@ -48,6 +48,7 @@ import threading
 import tomllib
 import uuid
 import webbrowser
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,8 @@ from . import __version__
 from .auth import TokenStore, is_loopback
 from .backbones.base import BackboneRequest
 from .bots.manifest import DEFAULT_SOUL
+from .core.model_router import classify as classify_prompt
+from .core.prompt import DEFAULT_IDENTITY
 from .core.events import (
     ErrorEvent,
     ModelComplete,
@@ -274,6 +277,15 @@ class WebUIServer:
         self._http_thread: threading.Thread | None = None
         self._approvals: dict[str, dict[str, Any]] = {}
         self._index_html: str | None = None
+        # in-memory usage ledger for the dashboard
+        self._usage: dict[str, dict[str, int]] = {}
+        self._usage_total = {"in": 0, "out": 0, "calls": 0}
+        self._usage_lock = threading.Lock()
+        # kanban board (tasks + artifacts)
+        from .core.kanban import KanbanBoard
+        self.kanban = KanbanBoard(
+            Path(app.config.data_dir) / "kanban.json",
+            root=Path(app.config.root))
 
     def pair_url(self, code: str) -> str:
         ip = self.host if self.host not in ("0.0.0.0", "::") else None
@@ -380,14 +392,22 @@ class WebUIServer:
         cfg = app.config
         providers = []
         for p in app.providers.enabled():
+            disc = sum(1 for m in p.models if m.discovered)
+            has_key = bool(p.key_present) and not p.local
             providers.append({
                 "id": p.id, "name": p.name, "api": p.api, "free": p.free_tier,
-                "key_env": p.api_key_env or "", "key": bool(p.key_present),
-                "key_mask": _mask_key(p.api_key) if p.key_present else None,
+                "key_env": "" if p.local else (p.api_key_env or ""),
+                "key": has_key,
+                "key_mask": _mask_key(p.api_key) if has_key else None,
                 "models": len(p.models), "key_url": p.key_url or "",
+                "local": bool(p.local), "discovered": disc,
             })
         models = [{"ref": f"{p.id}:{m.id}", "provider": p.id, "id": m.id,
-                   "free": bool(m.free), "ctx": m.context}
+                   "free": bool(m.free), "ctx": m.context,
+                   "local": bool(p.local), "discovered": bool(m.discovered),
+                   "installed": bool(m.installed),
+                   "params": str(m.meta.get("params") or ""),
+                   "family": str(m.meta.get("family") or "")}
                   for p, m in app.providers.list_models()]
         bots = []
         for info in app.manager.available():
@@ -404,15 +424,52 @@ class WebUIServer:
                     "max_parallel": bcfg.max_parallel,
                     "tools_allow": bcfg.tools_allow or [],
                     "tools_deny": bcfg.tools_deny or [],
+                    "source": bcfg.source or "",
                 })
             bots.append(d)
         routes: dict[str, list[str]] = {}
         for task, bb in (cfg.router or {}).items():
             routes.setdefault(bb, []).append(task)
-        backbones = [{"id": b.id, "label": b.label,
-                      "routes": routes.get(b.id, [])}
-                     for b in app.router().backbones.values()]
-        keys = sum(1 for p in app.providers.enabled() if p.key_present)
+        harness_roots = cfg.harness or {}
+        backbones = []
+        for b in app.router().backbones.values():
+            root = harness_roots.get(b.id, "")
+            agents = 0
+            if root:
+                try:
+                    from .core.harness_sync import discover_agents
+                    agents = len(discover_agents(Path(root)))
+                except Exception:  # noqa: BLE001
+                    agents = 0
+            backbones.append({"id": b.id, "label": b.label,
+                              "routes": routes.get(b.id, []),
+                              "connected": bool(root),
+                              "harness_path": root,
+                              "agents": agents})
+        # Local providers never need a key — don't count them as credentials.
+        keys = sum(1 for p in app.providers.enabled()
+                   if p.key_present and not p.local)
+        # cron jobs — enrich with the model-routing info the UI needs
+        cron_out = []
+        for job in app.cron.jobs():
+            spec = (job.get("model") or "").strip()
+            j = dict(job)
+            j["model_spec"] = spec
+            if spec in ("small", "medium", "large"):
+                j["model_mode"] = spec
+            elif spec:
+                j["model_mode"] = "manual"
+            else:
+                j["model_mode"] = "auto"
+            try:
+                j["model_resolved"] = app.cron.resolve_model(job)
+            except Exception:  # noqa: BLE001
+                j["model_resolved"] = ""
+            try:
+                j["size"] = classify_prompt(str(job.get("prompt") or ""))
+            except Exception:  # noqa: BLE001
+                j["size"] = "medium"
+            cron_out.append(j)
         return {
             "version": __version__,
             "root": str(cfg.root),
@@ -423,7 +480,7 @@ class WebUIServer:
             "models": models,
             "bots": bots,
             "groups": read_groups(app),
-            "cron": app.cron.jobs(),
+            "cron": cron_out,
             "tasks": app.db.list_tasks(),
             "skills": [{"id": s.id, "scope": s.scope, "desc": s.summary()}
                        for s in app.skills.scan() if not s.draft],
@@ -431,6 +488,237 @@ class WebUIServer:
                        for s in app.skills.drafts()],
             "backbones": backbones,
         }
+
+    # -- local model discovery -------------------------------------------
+    async def ep_discover_local(self) -> dict[str, Any]:
+        """Probe local runtimes (Ollama) and merge discovered models."""
+        summary = self.app.providers.discover_local(timeout=4.0)
+        return {
+            "discovered": summary,
+            "local": self.app.providers.local_status(),
+            "models": [{"ref": f"{p.id}:{m.id}", "provider": p.id,
+                        "id": m.id, "free": bool(m.free), "ctx": m.context,
+                        "local": bool(p.local), "discovered": bool(m.discovered),
+                        "installed": bool(m.installed),
+                        "params": str(m.meta.get("params") or ""),
+                        "family": str(m.meta.get("family") or "")}
+                       for p, m in self.app.providers.list_models()],
+        }
+
+    # -- dashboard -------------------------------------------------------
+    def _record_usage(self, model: str, in_tok: int, out_tok: int) -> None:
+        """Track token usage per model for the dashboard."""
+        with self._usage_lock:
+            row = self._usage.setdefault(model or "unknown",
+                                         {"in": 0, "out": 0, "calls": 0})
+            row["in"] += int(in_tok or 0)
+            row["out"] += int(out_tok or 0)
+            row["calls"] += 1
+            self._usage_total["in"] += int(in_tok or 0)
+            self._usage_total["out"] += int(out_tok or 0)
+            self._usage_total["calls"] += 1
+
+    def _dashboard_logs(self, limit: int = 80) -> list[dict[str, Any]]:
+        """Tail the newest AISHA log files, newest first."""
+        out: list[dict[str, Any]] = []
+        log_dir = Path(self.app.config.data_dir)
+        try:
+            files = sorted(log_dir.glob("*.log"),
+                           key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            files = []
+        for f in files[:3]:
+            try:
+                lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in reversed(lines):
+                line = line.strip()
+                if not line:
+                    continue
+                level = "INFO"
+                for lv in ("ERROR", "WARNING", "DEBUG", "CRITICAL"):
+                    if lv in line.upper():
+                        level = lv
+                        break
+                out.append({"file": f.name, "level": level, "line": line[:400]})
+                if len(out) >= limit:
+                    return out
+        return out
+
+    async def ep_dashboard(self) -> dict[str, Any]:
+        """Comprehensive dashboard payload: usage, agents, cron, logs, messages."""
+        app = self.app
+        cfg = app.config
+
+        # -- token + model usage -----------------------------------------
+        with self._usage_lock:
+            usage = {m: dict(v) for m, v in self._usage.items()}
+            totals = dict(self._usage_total)
+        model_usage = [
+            {"model": m, "in": v["in"], "out": v["out"],
+             "calls": v["calls"], "total": v["in"] + v["out"]}
+            for m, v in sorted(usage.items(),
+                               key=lambda kv: kv[1]["in"] + kv[1]["out"],
+                               reverse=True)
+        ]
+
+        # -- agents -------------------------------------------------------
+        agents = []
+        for info in app.manager.available():
+            d = dict(info)
+            bcfg = getattr(app.manager, "bots", {}).get(d.get("name", ""))
+            agents.append({
+                "name": d.get("name", ""),
+                "display": d.get("display") or d.get("name", ""),
+                "description": d.get("description", "") or "",
+                "model": (bcfg.model if bcfg else "") or "",
+                "provider": (bcfg.provider if bcfg else "") or "",
+                "skills": list(d.get("skills", []) or []),
+                "source": (bcfg.source if bcfg else "") or "",
+            })
+
+        # -- cron jobs with next/last run + status ------------------------
+        cron = []
+        for job in app.cron.jobs():
+            spec = (job.get("model") or "").strip()
+            try:
+                resolved = app.cron.resolve_model(job)
+            except Exception:  # noqa: BLE001
+                resolved = ""
+            try:
+                size = classify_prompt(str(job.get("prompt") or ""))
+            except Exception:  # noqa: BLE001
+                size = "medium"
+            if spec in ("small", "medium", "large"):
+                mode = spec
+            elif spec:
+                mode = "manual"
+            else:
+                mode = "auto"
+            cron.append({
+                "id": job.get("id", ""),
+                "bot": job.get("bot", ""),
+                "schedule": job.get("schedule", ""),
+                "prompt": (job.get("prompt", "") or "")[:180],
+                "deliver_to": job.get("deliver_to", "") or "",
+                "next_run": job.get("next_run") or "",
+                "last_run": job.get("last_run") or "",
+                "enabled": bool(job.get("enabled", 1)),
+                "model": resolved,
+                "model_spec": spec,
+                "model_mode": mode,
+                "model_pinned": mode == "manual",
+                "size": size,
+                "last_status": job.get("last_status", "") or "",
+                "last_result": (job.get("last_result", "") or "")[:400],
+                "runs": int(job.get("runs", 0) or 0),
+                "failures": int(job.get("failures", 0) or 0),
+            })
+        cron.sort(key=lambda j: (j["next_run"] == "", j["next_run"]))
+
+        # -- tasks (finished / failed status) -----------------------------
+        tasks = []
+        for t in app.db.list_tasks(limit=100):
+            tasks.append({
+                "id": t.get("id", ""),
+                "title": t.get("title", "") or t.get("prompt", "")[:80],
+                "status": t.get("status", "") or "pending",
+                "created_at": t.get("created_at", ""),
+                "updated_at": t.get("updated_at", ""),
+                "bot": t.get("bot", "") or "",
+            })
+
+        # -- last 5 chat messages ------------------------------------------
+        messages: list[dict[str, Any]] = []
+        try:
+            rows = app.db.list_sessions(limit=10)
+            for s in rows:
+                sid = s["id"]
+                hist = app.db.history(sid, limit=5)
+                for m in reversed(hist):
+                    messages.append({
+                        "session": sid,
+                        "bot": s.get("bot", "") or "",
+                        "role": m.get("role", ""),
+                        "content": (m.get("content", "") or "")[:300],
+                        "created_at": m.get("created_at", "") or "",
+                    })
+                if len(messages) >= 5:
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+        messages = messages[:5]
+
+        return {
+            "tokens": {
+                "input": totals["in"], "output": totals["out"],
+                "total": totals["in"] + totals["out"], "calls": totals["calls"],
+            },
+            "model_usage": model_usage,
+            "agents": agents,
+            "agent_count": len(agents),
+            "cron": cron,
+            "tasks": tasks,
+            "task_counts": {
+                "pending": sum(1 for t in tasks if t["status"] == "pending"),
+                "running": sum(1 for t in tasks if t["status"] == "running"),
+                "done": sum(1 for t in tasks
+                            if t["status"] in ("done", "completed", "finished")),
+                "failed": sum(1 for t in tasks
+                              if t["status"] in ("failed", "error", "cancelled")),
+            },
+            "logs": self._dashboard_logs(),
+            "messages": messages,
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+    # -- kanban board ----------------------------------------------------
+    async def ep_kanban_board(self) -> dict[str, Any]:
+        """Full Kanban board: columns + cards (tasks and artifacts)."""
+        return self.kanban.board()
+
+    async def ep_kanban_save(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Create / update / move / delete a Kanban card."""
+        action = str(body.get("action") or "create").strip().lower()
+        card_id = str(body.get("id") or "").strip()
+        try:
+            if action == "create":
+                if body.get("kind") == "artifact":
+                    card = self.kanban.add_artifact(
+                        title=str(body.get("title") or ""),
+                        kind=str(body.get("artifact_kind") or "file"),
+                        path=str(body.get("path") or ""),
+                        url=str(body.get("url") or ""),
+                        content=str(body.get("content") or ""),
+                        description=str(body.get("description") or ""),
+                        column=str(body.get("column") or "todo"),
+                        tags=body.get("tags") or [])
+                else:
+                    card = self.kanban.add_task(
+                        title=str(body.get("title") or ""),
+                        description=str(body.get("description") or ""),
+                        priority=str(body.get("priority") or "normal"),
+                        model=str(body.get("model") or ""),
+                        column=str(body.get("column") or "todo"),
+                        tags=body.get("tags") or [])
+            elif action == "update":
+                card = self.kanban.update(
+                    card_id, **{k: v for k, v in body.items()
+                                if k not in ("action", "id", "kind")})
+            elif action == "move":
+                card = self.kanban.move(card_id, str(body.get("column") or ""))
+            elif action == "delete":
+                ok = self.kanban.delete(card_id)
+                return {"ok": True, "deleted": ok, "board": self.kanban.board()}
+            elif action == "clear":
+                n = self.kanban.clear()
+                return {"ok": True, "cleared": n, "board": self.kanban.board()}
+            else:
+                raise ValueError(f"unknown action '{action}'")
+        except KeyError:
+            return {"error": f"card '{card_id}' not found"}
+        return {"ok": True, "card": card, "board": self.kanban.board()}
 
     async def ep_history(self, bot: str, group: str = "") -> dict[str, Any]:
         app = self.app
@@ -547,9 +835,15 @@ class WebUIServer:
                     session_id=sid, user_input=prompt,
                     system=app.system_prompt(), model_ref=model,
                     tool_ctx=ctx, backbone="native")
+            used_model = model or ""
             async for ev in events:
                 d = event_to_dict(ev)
                 if d:
+                    if d.get("type") == "run_start":
+                        used_model = d.get("model") or used_model
+                    elif d.get("type") == "usage":
+                        self._record_usage(used_model,
+                                           d.get("in", 0), d.get("out", 0))
                     emit(d)
         except Exception as exc:  # noqa: BLE001
             emit({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
@@ -786,20 +1080,63 @@ class WebUIServer:
             bot=str(body.get("bot") or "main").lstrip("@"),
             schedule=str(body.get("schedule") or ""),
             prompt=str(body.get("prompt") or ""),
-            deliver_to=str(body.get("deliver") or "cli"))
+            deliver_to=str(body.get("deliver") or "cli"),
+            model=str(body.get("model") or ""))
         return {"job": job}
+
+    async def ep_cron_model(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Set the model-routing mode for a cron job.
+
+        ``mode`` may be:
+
+        ``auto``    — pick the model from the task-size heuristic
+        ``small`` / ``medium`` / ``large`` — force that size tier
+        ``manual``  — pin ``model`` (``provider:model``) exactly
+        """
+        from .core.model_router import SIZES, classify, pick_model
+        job_id = str(body.get("id") or "")
+        mode = str(body.get("mode") or "auto").strip().lower()
+        manual = str(body.get("model") or "").strip()
+
+        if mode == "manual":
+            if not manual:
+                raise ValueError("manual mode requires a model")
+            spec = manual
+        elif mode in SIZES:
+            spec = mode
+        else:
+            mode = "auto"
+            spec = ""
+
+        job = self.app.cron.set_model(job_id, spec)
+        available = []
+        try:
+            for p, m in self.app.providers.list_models():
+                available.append(f"{p.id}:{m.id}")
+        except Exception:  # noqa: BLE001
+            pass
+        resolved = self.app.cron.resolve_model(job)
+        return {"job": job, "resolved": resolved, "mode": mode,
+                "spec": spec,
+                "size": classify(str(job.get("prompt") or ""))}
 
     def ep_cron_remove(self, job_id: str) -> dict[str, Any]:
         return {"removed": bool(self.app.cron.remove(job_id))}
 
     async def ep_provider_test(self, body: dict[str, Any]) -> dict[str, Any]:
-        from .providers.health import test_all
+        from .providers.health import detect_local, test_all
         results = await test_all(self.app.providers, self.app.llm, None,
                                  free_only=bool(body.get("free_only")))
-        return {"results": [
-            {"provider": r.provider, "model": r.model, "status": r.status,
-             "ok": bool(r.ok), "ms": r.latency_ms, "error": r.error}
-            for r in results]}
+        out = [{"provider": r.provider, "model": r.model, "status": r.status,
+                "ok": bool(r.ok), "ms": r.latency_ms, "error": r.error}
+               for r in results]
+        # auto-detect local daemons (Ollama) so the UI can show a chip
+        detect: dict[str, Any] = {}
+        for pid in {r.provider for r in results}:
+            d = detect_local(pid)
+            if d is not None:
+                detect[pid] = d
+        return {"results": out, "detect": detect}
 
     async def ep_backbone_test(self) -> dict[str, Any]:
         router = self.app.router()
@@ -808,11 +1145,193 @@ class WebUIServer:
             try:
                 h = await bb.health()
                 out.append({"id": name, "ok": bool(h.ok),
-                            "version": h.version, "detail": h.detail[:200]})
+                            "version": h.version, "detail": h.detail[:200],
+                            "connected": bool((self.app.config.harness or {}).get(name)),
+                            "harness_path": (self.app.config.harness or {}).get(name, ""),
+                            })
             except Exception as exc:  # noqa: BLE001
                 out.append({"id": name, "ok": False, "version": "",
-                            "detail": f"{type(exc).__name__}: {exc}"[:200]})
+                            "detail": f"{type(exc).__name__}: {exc}"[:200],
+                            "connected": bool((self.app.config.harness or {}).get(name)),
+                            "harness_path": (self.app.config.harness or {}).get(name, ""),
+                            })
         return {"results": out}
+
+    # -- memory (ChromaDB vector RAG) --------------------------------------
+    async def ep_memory_install(self) -> dict[str, Any]:
+        """Start (or report) the background `pip install chromadb`."""
+        from .core.vector_memory import chroma_status, start_install
+
+        installed, version = chroma_status()
+        if installed:
+            return {"ok": True, "already": True, "installed": True,
+                    "version": version}
+        status = start_install(self.app.config)
+        return {"ok": status["state"] in ("running", "done"),
+                "already": False, **status}
+
+    async def ep_memory_sync(self) -> dict[str, Any]:
+        """Sync AISHA + connected-harness agent memory into ChromaDB."""
+        from .core.harness_sync import sync_all
+        from .core.vector_memory import chroma_status
+
+        installed, _ = chroma_status()
+        if not installed:
+            raise ValueError("chromadb is not installed — use Install first")
+        vm = self._vector()
+        res = sync_all(vm, self.app.config,
+                       tuple(getattr(self.app.manager, "bots", {})))
+        return {"ok": True, **res}
+
+    async def ep_memory_search(self, body: dict[str, Any]) -> dict[str, Any]:
+        from .core.vector_memory import chroma_status
+
+        installed, _ = chroma_status()
+        if not installed:
+            raise ValueError("chromadb is not installed")
+        query = str(body.get("query") or "").strip()
+        if not query:
+            raise ValueError("query is required")
+        k = int(body.get("k") or 5)
+        return {"ok": True, "query": query,
+                "results": self._vector().search(query, k=k)}
+
+    # -- harness connect / agent sync --------------------------------------
+    async def ep_backbone_connect(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Connect an external harness (path or auto-detect) for agent sync."""
+        from .config import BackboneConfig
+        from .core.harness_sync import auto_detect, discover_agents, validate_root
+
+        hid = str(body.get("id") or "").strip().lower()
+        if not hid:
+            raise ValueError("missing backbone id")
+        raw = str(body.get("path") or "").strip()
+        if raw:
+            root = Path(raw).expanduser()
+        else:
+            detected = auto_detect(hid)
+            if detected is None:
+                raise ValueError(
+                    f"could not auto-detect a {hid} install — "
+                    f"paste its root folder path (one containing "
+                    f"agents/*/SOUL.md)")
+            root = detected
+        check = validate_root(root)
+        if not check["ok"]:
+            raise ValueError(check["error"])
+
+        cfg = self.app.config
+        cfg.harness[hid] = str(root)
+        self._save_toml_table("harness", dict(cfg.harness))
+
+        # make sure the backbone itself is enabled + router rebuilt
+        bcfg = cfg.backbones.get(hid)
+        if bcfg is None:
+            cfg.backbones[hid] = BackboneConfig(id=hid, enabled=True)
+        elif not bcfg.enabled:
+            bcfg.enabled = True
+            self._backbone_enable_toml(hid)
+        try:
+            self.app._router = None  # force router rebuild with new config
+        except Exception:  # noqa: BLE001
+            pass
+
+        agents = discover_agents(root)
+        return {"ok": True, "id": hid, "path": str(root),
+                "agents": len(agents),
+                "names": [a["name"] for a in agents]}
+
+    def _backbone_enable_toml(self, hid: str) -> None:
+        self._backbone_set_enabled(hid, True)
+
+    def _backbone_set_enabled(self, hid: str, enabled: bool) -> None:
+        """Set `enabled = <bool>` inside [backbones.<id>] (creates it if absent)."""
+        import re as _re
+        path = self.app.config.root / "aisha.toml"
+        try:
+            content = path.read_text(encoding="utf-8") if path.is_file() else ""
+            val = "true" if enabled else "false"
+            pat = (rf"(\[{_re.escape('backbones')}\.{_re.escape(hid)}\]"
+                   rf"[^\[]*?)enabled\s*=\s*(?:true|false)")
+            new, n = _re.subn(pat, rf"\1enabled = {val}", content, count=1)
+            if not n:
+                block = f"[backbones.{hid}]\nenabled = {val}\n"
+                if _re.search(rf"^\[backbones\.{_re.escape(hid)}\]",
+                              content, _re.M):
+                    new = _re.sub(
+                        rf"^\[backbones\.{_re.escape(hid)}\].*?(?=^\[|\Z)",
+                        lambda _m: block, content,
+                        flags=_re.M | _re.S)
+                else:
+                    new = (content
+                           + ("" if content.endswith("\n") or not content
+                              else "\n")
+                           + ("\n" if not content.endswith("\n\n") else "")
+                           + block)
+            path.write_text(new, encoding="utf-8")
+        except Exception:  # noqa: BLE001 — best effort persist
+            pass
+
+    async def ep_harness_agents(self) -> dict[str, Any]:
+        """List agents discovered in every connected harness (sync preview)."""
+        from .core.harness_sync import discover_agents
+
+        out: list[dict[str, Any]] = []
+        known = set(getattr(self.app.manager, "bots", {}))
+        for hid, root in (self.app.config.harness or {}).items():
+            if not str(root).strip():
+                continue
+            for a in discover_agents(Path(root)):
+                out.append({
+                    "harness": hid,
+                    "name": a["name"],
+                    "description": a["description"],
+                    "skills": a["skills"],
+                    "memory_files": a["memory_files"],
+                    "soul": a["soul"][:4000],
+                    "path": a["path"],
+                    "synced": a["name"].lower() in known,
+                })
+        return {"agents": out, "harness": list(self.app.config.harness or {})}
+
+    async def ep_agents_sync(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Import harness agents (SOUL.md + skills + memory) as AISHA bots."""
+        from .core.harness_sync import copy_agent_to_bot, discover_agents
+
+        wanted_h = str(body.get("harness") or "").strip().lower()
+        only = {str(n).strip().lower().lstrip("@")
+                for n in (body.get("names") or []) if str(n).strip()}
+        bots_dir = self.app.config.resolve(self.app.config.bots_dir)
+        imported: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        errors: list[str] = []
+
+        for hid, root in (self.app.config.harness or {}).items():
+            if wanted_h and hid != wanted_h:
+                continue
+            if not str(root).strip():
+                continue
+            for agent in discover_agents(Path(root)):
+                key = agent["name"].lower()
+                if only and key not in only:
+                    continue
+                res = copy_agent_to_bot(agent, bots_dir, hid)
+                if res.get("ok"):
+                    imported.append(res)
+                elif res.get("error") == "bot already exists":
+                    skipped.append(res)
+                else:
+                    errors.append(res.get("error") or agent["name"])
+
+        if imported:
+            self.app.manager.load()
+            try:
+                self.app.skills.scan(reload=True)
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": not errors, "imported": imported,
+                "skipped": skipped, "errors": errors,
+                "count": len(imported)}
 
     async def ep_skill(self, action: str, skill_id: str) -> dict[str, Any]:
         if action == "approve":
@@ -834,6 +1353,49 @@ class WebUIServer:
             return None, self._pair_page(
                 "", "Pairing code invalid or expired — run `aisha pair` again.")
         page = self._pair_page(dev.token)
+        
+        # --- Sync backbone agents upon successful pairing ---
+        # When a backbone device is paired, discover its agents and add them to the system bot list
+        try:
+            backbone_name = getattr(dev, "backbone", None)
+            if backbone_name and backbone_name in self.app.router().backbones:
+                backbone = self.app.router().backbones[backbone_name]
+                # Add Hermes agents when Hermes backbone connects
+                if backbone_name == "hermes":
+                    hermes_agents = [
+                        {"name": "@orchestrator", "id": "orchestrator", "model": "", "provider": "", "description": "Hermes orchestrator agent", "max_hops": 4},
+                        {"name": "@messenger", "id": "messenger", "model": "", "provider": "", "description": "Hermes messenger agent", "max_hops": 4},
+                        {"name": "@coordinator", "id": "coordinator", "model": "", "provider": "", "description": "Hermes coordinator agent", "max_hops": 4},
+                    ]
+                    for agent in hermes_agents:
+                        if agent["name"] not in [b.get("name", "") for b in self.app.bots]:
+                            self.app.bots.append({
+                                "name": agent["name"],
+                                "id": agent["id"],
+                                "model": agent["model"],
+                                "provider": agent["provider"],
+                                "description": agent["description"],
+                                "max_hops": agent["max_hops"],
+                                "is_backbone_agent": True
+                            })
+                # fallback: discover agents from backbone configuration
+                elif hasattr(backbone, "agents") and backbone.agents:
+                    backbone_agents = backbone.agents
+                    for agent in backbone_agents:
+                        agent_name = agent.get("name", "") or agent.get("id", "")
+                        if agent_name and agent_name not in [b.get("name", "") for b in self.app.bots]:
+                            self.app.bots.append({
+                                "name": agent_name,
+                            "id": agent.get("id", agent_name),
+                            "model": agent.get("model", ""),
+                            "provider": agent.get("provider", ""),
+                            "description": agent.get("description", ""),
+                            "max_hops": agent.get("max_hops", 4),
+                            "is_backbone_agent": True
+                        })
+        except Exception:
+            pass  # Best-effort sync; don't break pairing flow
+        
         return {"ok": True, "token": dev.token, "device": dev.name}, page
 
     def ep_devices(self) -> dict[str, Any]:
@@ -944,6 +1506,12 @@ class WebUIServer:
             "approval_mode": cfg.approval.mode,
             "fallback": cfg.fallback,
         }
+        # master prompt — global identity override for every run
+        categories["master"] = {
+            "master_prompt": cfg.master_prompt or "",
+            "active": bool((cfg.master_prompt or "").strip()),
+            "default_identity_preview": DEFAULT_IDENTITY.strip()[:600],
+        }
         # sessions
         categories["sessions"] = {
             "total": len(self.app.db.list_sessions(limit=1000)),
@@ -969,8 +1537,21 @@ class WebUIServer:
             "default_model": cfg.default_model,
             "providers": providers_out,
         }
-        # logs
+        # logs (real files + level, persisted to [logs])
+        log_dir = Path(cfg.data_dir)
+        log_files = []
+        try:
+            for f in sorted(log_dir.glob("*.log"), key=lambda p: p.stat().st_mtime,
+                            reverse=True)[:10]:
+                log_files.append({"name": f.name, "size": f.stat().st_size,
+                                  "path": str(f)})
+        except OSError:
+            pass
+        raw_logs = self._toml_raw().get("logs") or {}
         categories["logs"] = {
+            "level": str(raw_logs.get("level", "info")),
+            "dir": str(log_dir),
+            "files": log_files,
             "trace_events": 0,
             "error_count": 0,
         }
@@ -986,18 +1567,20 @@ class WebUIServer:
             "drafts": len(self.app.skills.drafts()),
             "items": cats_skills,
         }
-        # plugins (backbones)
+        # plugins (backbones — enable/disable from the UI)
         try:
             bb_dict = self.app.router().backbones
-            bb_out = [{"id": b.id, "label": b.label} for b in bb_dict.values()]
+            bb_out = [{"id": b.id, "label": b.label,
+                       "enabled": bool(getattr(b, "enabled", True))}
+                      for b in bb_dict.values()]
         except Exception:  # noqa: BLE001
             bb_out = []
         categories["plugins"] = {
             "backbones": bb_out,
         }
-        # mcp
+        # mcp (persisted in <root>/mcp.json + live registrations)
         categories["mcp"] = {
-            "servers": [],
+            "servers": self._mcp_persisted(),
         }
         # channels
         categories["channels"] = {
@@ -1027,18 +1610,111 @@ class WebUIServer:
         }
         # keys
         categories["keys"] = providers_out
-        # system
+        # system (real runtime info — no hardcoding)
+        import platform as _platform
+        import sys as _sys
+        try:
+            from .core.vector_memory import chroma_status as _cs
+            _chroma = _cs()
+        except Exception:  # noqa: BLE001
+            _chroma = (False, None)
         categories["system"] = {
             "version": __version__,
-            "python": "3.12",
-            "platform": "windows",
+            "python": _platform.python_version(),
+            "python_executable": _sys.executable,
+            "platform": (f"{_platform.system()} {_platform.release()} "
+                         f"({_platform.machine()})"),
+            "platform_id": _platform.platform(),
+            "root": str(cfg.root),
+            "home": str(cfg.home),
+            "data_dir": str(cfg.data_dir),
+            "approval": cfg.approval.mode,
+            "counts": {
+                "bots": len(getattr(self.app.manager, "bots", {}) or {}),
+                "skills": len([s for s in self.app.skills.scan()
+                               if not s.draft]),
+                "sessions": len(self.app.db.list_sessions(limit=1000)),
+                "cron": (len(self.app.cron.jobs())
+                         if hasattr(self.app, "cron") else 0),
+                "providers": len(providers_out),
+                "backbones": len(bb_out),
+            },
+            "chromadb": bool(_chroma[0]),
+            "chromadb_version": _chroma[1],
+            "vector_enabled": bool(cfg.vector_enabled),
+            "harness": dict(cfg.harness or {}),
         }
-        # docs
-        categories["docs"] = {
-            "changelog_entries": 5,
-        }
+        # docs (synced from README.md + live changelog)
+        categories["docs"] = self._docs_status()
+        # memory (ChromaDB vector RAG + harness sync)
+        categories["memory"] = self._memory_status()
 
         return {"categories": categories}
+
+    def _docs_status(self) -> dict[str, Any]:
+        """Docs settings — section index parsed from README.md."""
+        cfg = self.app.config
+        readme = cfg.root / "README.md"
+        sections: list[dict[str, str]] = []
+        readme_ok = readme.is_file()
+        if readme_ok:
+            try:
+                for line in readme.read_text(encoding="utf-8",
+                                             errors="replace").splitlines():
+                    m = line.strip()
+                    if m.startswith("### "):
+                        sections.append({"level": "3", "title": m[4:].strip()})
+                    elif m.startswith("## "):
+                        sections.append({"level": "2", "title": m[3:].strip()})
+            except OSError:
+                readme_ok = False
+        entries = 0
+        try:
+            entries = len(self.ep_changelog().get("changelog") or [])
+        except Exception:  # noqa: BLE001
+            entries = 0
+        return {
+            "readme": str(readme) if readme_ok else "",
+            "readme_found": readme_ok,
+            "sections": sections[:40],
+            "section_count": len(sections),
+            "changelog_entries": entries,
+            "changelog": (self.ep_changelog().get("changelog") or [])[:5],
+        }
+
+    # -- memory (ChromaDB) helpers ------------------------------------
+    def _vector(self):
+        from .core.vector_memory import VectorMemory
+        return VectorMemory(self.app.config)
+
+    def _memory_status(self) -> dict[str, Any]:
+        from .core.vector_memory import chroma_status, install_status
+
+        cfg = self.app.config
+        vm = self._vector()
+        st = vm.status()
+        harness = {}
+        roots = cfg.harness or {}
+        for hid, root in roots.items():
+            n = 0
+            try:
+                from .core.harness_sync import discover_agents
+                n = len(discover_agents(Path(root)))
+            except Exception:  # noqa: BLE001
+                n = 0
+            harness[hid] = {"path": root, "agents": n}
+        return {
+            "chroma_installed": bool(st.get("installed")),
+            "chroma_version": st.get("version"),
+            "enabled": bool(st.get("enabled")),
+            "path": st.get("path", ""),
+            "count": int(st.get("count") or 0),
+            "collections": st.get("collections") or [],
+            "error": st.get("error", ""),
+            "install": install_status(),
+            "harness": harness,
+            "harness_connected": bool(roots),
+        }
 
     def ep_settings_get(self, category: str) -> dict[str, Any]:
         """Return a single settings category."""
@@ -1069,6 +1745,14 @@ class WebUIServer:
             if "fallback" in body:
                 cfg.fallback = [str(x) for x in body["fallback"]]; updated.append("fallback")
 
+        elif category == "master":
+            # global master prompt — overrides the identity layer for all runs
+            raw = body.get("master_prompt")
+            if raw is None:
+                raise ValueError("master_prompt required (send an empty string to clear)")
+            cfg.master_prompt = str(raw)
+            updated.append("master_prompt")
+
         elif category == "models":
             if "default_provider" in body and body["default_provider"]:
                 cfg.default_provider = str(body["default_provider"]); updated.append("default_provider")
@@ -1081,30 +1765,126 @@ class WebUIServer:
         elif category == "keys":
             pass  # keys managed via /api/provider/key
 
+        elif category == "memory":
+            if "enabled" in body:
+                cfg.vector_enabled = bool(body["enabled"]); updated.append("enabled")
+            if "path" in body:
+                raw = str(body["path"] or "").strip()
+                cfg.vector_path = Path(raw) if raw else None
+                updated.append("path")
+            if updated:
+                self._save_toml_table("vector", {
+                    "enabled": bool(cfg.vector_enabled),
+                    "path": str(cfg.vector_path or ""),
+                })
+
+        elif category == "logs":
+            if "level" in body:
+                lvl = str(body["level"]).strip().lower()
+                if lvl not in ("debug", "info", "warning", "error"):
+                    raise ValueError(f"invalid log level '{lvl}'")
+                self._save_toml_table("logs", {"level": lvl})
+                updated.append("level")
+
+        elif category == "mcp":
+            # body.servers = [{id, name, command, url, enabled}] — replaces the list
+            raw = body.get("servers")
+            if raw is None:
+                raise ValueError("servers list required")
+            if not isinstance(raw, list):
+                raise ValueError("servers must be a list")
+            servers: list[dict[str, Any]] = []
+            for i, s in enumerate(raw):
+                if not isinstance(s, dict):
+                    continue
+                sid = str(s.get("id") or s.get("name") or "").strip()
+                if not sid:
+                    raise ValueError(f"server #{i + 1} is missing an id")
+                entry = {
+                    "id": sid,
+                    "name": str(s.get("name") or sid),
+                    "command": ([str(c) for c in s["command"]]
+                                if isinstance(s.get("command"), list)
+                                else ([str(s["command"]).strip()]
+                                      if str(s.get("command") or "").strip()
+                                      else None)),
+                    "url": str(s.get("url") or "").strip() or None,
+                    "env": ({str(k): str(v)
+                             for k, v in s["env"].items()}
+                            if isinstance(s.get("env"), dict) else {}),
+                    "enabled": bool(s.get("enabled", True)),
+                }
+                if not entry["command"] and not entry["url"]:
+                    raise ValueError(f"server '{sid}' needs a command or url")
+                servers.append(entry)
+            self._mcp_save(servers)
+            # register live so the client sees them immediately
+            try:
+                from .mcp.client import MCPServerConfig, get_mcp_client
+                client = get_mcp_client()
+                client.servers = {
+                    s["id"]: MCPServerConfig(
+                        id=s["id"], name=s["name"], command=s["command"],
+                        url=s["url"], env=s["env"], enabled=s["enabled"])
+                    for s in servers
+                }
+            except Exception:  # noqa: BLE001 — persistence already done
+                pass
+            updated.append("servers")
+
+        elif category == "plugins":
+            # body.enabled = {backbone_id: bool} — flips [backbones.<id>].enabled
+            flags = body.get("enabled")
+            if not isinstance(flags, dict) or not flags:
+                raise ValueError("enabled map required ({id: bool})")
+            bcfgs = getattr(cfg, "backbones", {})
+            for bid, val in flags.items():
+                bid = str(bid)
+                if bid not in bcfgs:
+                    raise ValueError(f"unknown backbone '{bid}'")
+                bcfgs[bid].enabled = bool(val)
+                self._backbone_set_enabled(bid, bool(val))
+                updated.append(bid)
+
         else:
             raise ValueError(f"settings category '{category}' is read-only in this build")
 
         # persist config to aisha.toml if anything changed
-        if updated:
+        if updated and category != "memory":
             self._save_config_core(cfg)
 
         return {"ok": True, "category": category, "updated": updated}
 
+    @staticmethod
+    def _toml_quote(v: Any) -> str:
+        """TOML literal for a scalar — multi-line strings use \"\"\" blocks."""
+        s = str(v)
+        if "\n" in s or "\r" in s:
+            body = s.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+            # a trailing quote right before the closing delimiter must be escaped
+            if body.endswith('"'):
+                body = body[:-1] + '\\"'
+            return '"""' + body + '"""'
+        return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
     def _save_config_core(self, cfg: Any) -> None:
         """Persist core config fields back to aisha.toml [core] table."""
-        import tomllib
         path = cfg.root / "aisha.toml"
         data: dict[str, Any] = {}
         if path.is_file():
             with path.open("rb") as fh:
                 data = tomllib.load(fh)
         core = data.setdefault("core", {})
+        # [core] may already carry approval_mode from a previous save;
+        # drop it so the explicit append below emits it exactly once.
+        core.pop("approval_mode", None)
         core["default_provider"] = cfg.default_provider
         core["default_model"] = cfg.default_model
         core["max_iterations"] = cfg.max_iterations
         core["context_window"] = cfg.context_window
         core["compression_threshold"] = cfg.compression_threshold
         core["fallback"] = cfg.fallback
+        core["master_prompt"] = cfg.master_prompt or ""
         approval = data.setdefault("approval", {})
         approval["mode"] = cfg.approval.mode
         try:
@@ -1116,10 +1896,10 @@ class WebUIServer:
                 elif isinstance(v, (int, float)):
                     lines.append(f"{k} = {v}")
                 elif isinstance(v, list):
-                    items = ", ".join(f'"{str(x)}"' for x in v)
+                    items = ", ".join(self._toml_quote(x) for x in v)
                     lines.append(f"{k} = [{items}]")
                 else:
-                    lines.append(f'{k} = "{v}"')
+                    lines.append(f"{k} = {self._toml_quote(v)}")
             if "approval" in data:
                 ap = data["approval"]
                 if isinstance(ap, dict) and "mode" in ap:
@@ -1127,14 +1907,75 @@ class WebUIServer:
             text = ""
             # rewrite whole file preserving other tables is complex; just append/replace [core]
             # Simplest safe approach: rewrite only known sections we own
-            content = path.read_text(encoding="utf-8")
+            content = path.read_text(encoding="utf-8") if path.is_file() else ""
             # replace [core] block
             import re as _re
             new_block = "[core]\n" + "\n".join(lines) + "\n"
             if _re.search(r"^\[core\]", content, _re.M):
-                content = _re.sub(r"^\[core\].*?(?=^\[|\Z)", new_block, content, flags=_re.M | _re.S)
+                # lambda replacement: a plain-string replacement would
+                # re-interpret "\\" escapes and corrupt Windows paths.
+                content = _re.sub(r"^\[core\].*?(?=^\[|\Z)",
+                                  lambda _m: new_block, content,
+                                  flags=_re.M | _re.S)
             else:
                 content += "\n" + new_block
+            path.write_text(content, encoding="utf-8")
+        except Exception:  # noqa: BLE001 — best effort persist
+            pass
+
+    def _toml_raw(self) -> dict[str, Any]:
+        """Parse aisha.toml into a dict (empty on any failure)."""
+        path = self.app.config.root / "aisha.toml"
+        try:
+            with path.open("rb") as fh:
+                return tomllib.load(fh)
+        except Exception:  # noqa: BLE001 — missing/corrupt file → defaults
+            return {}
+
+    # -- MCP servers persisted in <root>/mcp.json ------------------------
+    def _mcp_path(self) -> Path:
+        return self.app.config.root / "mcp.json"
+
+    def _mcp_persisted(self) -> list[dict[str, Any]]:
+        try:
+            data = json.loads(self._mcp_path().read_text(encoding="utf-8"))
+            out = data if isinstance(data, list) else data.get("servers", [])
+            return [s for s in out if isinstance(s, dict)]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _mcp_save(self, servers: list[dict[str, Any]]) -> None:
+        self._mcp_path().write_text(
+            json.dumps(servers, indent=2), encoding="utf-8")
+
+    def _save_toml_table(self, table: str, values: dict[str, Any]) -> None:
+        """Rewrite one flat TOML table (e.g. [vector]) in aisha.toml."""
+        import re as _re
+        cfg = self.app.config
+        path = cfg.root / "aisha.toml"
+        try:
+            content = path.read_text(encoding="utf-8") if path.is_file() else ""
+            lines: list[str] = []
+            for k, v in values.items():
+                if isinstance(v, bool):
+                    lines.append(f"{k} = {'true' if v else 'false'}")
+                elif isinstance(v, (int, float)):
+                    lines.append(f"{k} = {v}")
+                elif isinstance(v, list):
+                    items = ", ".join(self._toml_quote(x) for x in v)
+                    lines.append(f"{k} = [{items}]")
+                else:
+                    lines.append(f"{k} = {self._toml_quote(v)}")
+            new_block = f"[{table}]\n" + "\n".join(lines) + "\n"
+            if _re.search(rf"^\[{_re.escape(table)}\]", content, _re.M):
+                # NB: replacement must be a callable — passing new_block as a
+                # string makes re.sub interpret "\\" as an escape and corrupt
+                # Windows paths (C:\\Users -> C:\Users -> invalid TOML).
+                content = _re.sub(
+                    rf"^\[{_re.escape(table)}\].*?(?=^\[|\Z)",
+                    lambda _m: new_block, content, flags=_re.M | _re.S)
+            else:
+                content += ("\n" if content and not content.endswith("\n") else "") + new_block
             path.write_text(content, encoding="utf-8")
         except Exception:  # noqa: BLE001 — best effort persist
             pass
@@ -1572,6 +2413,13 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json({"ok": True, "version": __version__})
                 if url.path == "/api/state":
                     return self._json(uiserver.call(uiserver.ep_state()))
+                if url.path == "/api/dashboard":
+                    return self._json(uiserver.call(uiserver.ep_dashboard()))
+                if url.path == "/api/kanban":
+                    return self._json(uiserver.call(uiserver.ep_kanban_board()))
+                if url.path == "/api/providers/local":
+                    return self._json(uiserver.call(uiserver.ep_discover_local(),
+                                                    timeout=30.0))
                 if url.path == "/api/devices":
                     return self._json(uiserver.ep_devices())
                 if url.path == "/api/checkpoints":
@@ -1623,6 +2471,9 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json(uiserver.ep_mcp_servers())
                 if url.path == "/api/mcp/tools":
                     return self._json(uiserver.ep_mcp_tools())
+                if url.path == "/api/harness/agents":
+                    return self._json(
+                        uiserver.call(uiserver.ep_harness_agents()))
                 if url.path == "/api/apps":
                     return self._json(uiserver.ep_apps_list())
                 if url.path.startswith("/api/apps/"):
@@ -1675,6 +2526,14 @@ def _make_handler(uiserver: WebUIServer):
                             uiserver.call(uiserver.ep_cron_add(body)))
                     except ValueError as exc:
                         return self._json({"error": str(exc)}, 400)
+                if path == "/api/cron/model":
+                    try:
+                        return self._json(
+                            uiserver.call(uiserver.ep_cron_model(body)))
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
+                    except KeyError as exc:
+                        return self._json({"error": f"job {exc} not found"}, 404)
                 if path == "/api/provider/test":
                     return self._json(
                         uiserver.call(uiserver.ep_provider_test(body),
@@ -1689,6 +2548,34 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json(
                         uiserver.call(uiserver.ep_backbone_test(),
                                       timeout=120.0))
+                if path == "/api/backbone/connect":
+                    try:
+                        return self._json(
+                            uiserver.call(uiserver.ep_backbone_connect(body),
+                                          timeout=60.0))
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
+                if path == "/api/memory/install":
+                    return self._json(uiserver.call(uiserver.ep_memory_install()))
+                if path == "/api/memory/sync":
+                    return self._json(
+                        uiserver.call(uiserver.ep_memory_sync(), timeout=300.0))
+                if path == "/api/memory/search":
+                    try:
+                        return self._json(
+                            uiserver.call(uiserver.ep_memory_search(body)))
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
+                if path == "/api/agents/sync":
+                    return self._json(
+                        uiserver.call(uiserver.ep_agents_sync(body),
+                                      timeout=300.0))
+                if path == "/api/kanban/save":
+                    try:
+                        return self._json(
+                            uiserver.call(uiserver.ep_kanban_save(body)))
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
                 if path in ("/api/bot/create", "/api/bot/update"):
                     ep = (uiserver.ep_bot_create if path.endswith("create")
                           else uiserver.ep_bot_update)
@@ -1738,9 +2625,13 @@ def _make_handler(uiserver: WebUIServer):
                             uiserver.ep_session_title(parts[1], body))
                 if path.startswith("/api/settings/"):
                     parts = path.strip("/").split("/")
-                    if len(parts) == 2:
-                        return self._json(
-                            uiserver.ep_settings_set(parts[1], body))
+                    if len(parts) == 3:
+                        try:
+                            return self._json(
+                                uiserver.ep_settings_set(parts[2], body))
+                        except ValueError as exc:
+                            return self._json({"error": str(exc)}, 400)
+                    self._json({"error": "not found"}, 404)
                 if path == "/api/mcp/connect":
                     return self._json(uiserver.ep_mcp_connect(body))
                 if path == "/api/mcp/disconnect":

@@ -93,8 +93,11 @@ class BotManager:
 
     # ------------------------------------------------------------------
     def system_for(self, bot: BotConfig) -> str:
+        # A globally configured master prompt overrides the bot's SOUL.md
+        # identity (see Settings → Master Prompt).
+        master = (self.config.master_prompt or "").strip() or bot.master_prompt
         ctx = PromptContext(
-            master_prompt=bot.master_prompt,
+            master_prompt=master,
             skill_index=self.skills.index_for_bot(bot.name, bot.skills),
             context_text=load_context_file(self.config.root),
             memory_text=self.memory.combined_text(bot.name),
@@ -215,6 +218,7 @@ class BotManager:
         interactive: bool = True,
         delegation_hops: int = 1,
         forward_events: bool = False,
+        model_ref: str | None = None,
     ) -> tuple[str, str]:
         """Run a turn collecting final text. Returns (text, error)."""
         parts: list[str] = []
@@ -222,6 +226,7 @@ class BotManager:
         async for ev in self.run_turn(
             bot_name, user_input, thread=thread, emit=emit, approve=approve,
             interactive=interactive, delegation_hops=delegation_hops,
+            model_ref=model_ref,
         ):
             if isinstance(ev, TextDelta):
                 parts.append(ev.text)

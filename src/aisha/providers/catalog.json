@@ -125,9 +125,21 @@
       "free_tier": true,
       "local": true,
       "models": [
-        {"id": "llama3.1:8b", "name": "Llama 3.1 8B (local)", "context": 131072, "free": true, "tools": true},
-        {"id": "qwen3:8b", "name": "Qwen3 8B (local)", "context": 131072, "free": true, "tools": true},
-        {"id": "gemma3:12b", "name": "Gemma 3 12B (local)", "context": 131072, "free": true, "tools": true}
+        {"id": "qwen2.5:0.5b", "name": "Qwen2.5 0.5B (tiny · 8K)", "context": 8000, "free": true, "tools": true},
+        {"id": "qwen2.5:1.5b", "name": "Qwen2.5 1.5B (small · 8K)", "context": 8000, "free": true, "tools": true},
+        {"id": "llama3.2:1b", "name": "Llama 3.2 1B (small · 8K)", "context": 8000, "free": true, "tools": true},
+        {"id": "llama3.2:3b", "name": "Llama 3.2 3B (small · 8K)", "context": 8000, "free": true, "tools": true},
+        {"id": "gemma2:2b", "name": "Gemma 2 2B (small · 8K)", "context": 8000, "free": true, "tools": true},
+        {"id": "phi3:mini", "name": "Phi-3 Mini (small · 8K)", "context": 8000, "free": true, "tools": true},
+        {"id": "llama3.1:8b", "name": "Llama 3.1 8B (mid · 128K)", "context": 131072, "free": true, "tools": true},
+        {"id": "qwen3:8b", "name": "Qwen3 8B (mid · 40K)", "context": 40960, "free": true, "tools": true},
+        {"id": "gemma3:12b", "name": "Gemma 3 12B (mid · 128K)", "context": 131072, "free": true, "tools": true},
+        {"id": "mistral:7b", "name": "Mistral 7B (mid · 32K)", "context": 32768, "free": true, "tools": true},
+        {"id": "qwen2.5:32b", "name": "Qwen2.5 32B (large · 32K)", "context": 32768, "free": true, "tools": true},
+        {"id": "llama3.3:70b", "name": "Llama 3.3 70B (large · 128K)", "context": 131072, "free": true, "tools": true},
+        {"id": "qwen3:32b", "name": "Qwen3 32B (large · 40K)", "context": 40960, "free": true, "tools": true},
+        {"id": "deepseek-r1:32b", "name": "DeepSeek R1 32B (large · 40K)", "context": 40960, "free": true, "tools": true},
+        {"id": "gpt-oss:20b", "name": "GPT-OSS 20B (large · 128K)", "context": 131072, "free": true, "tools": true}
       ]
     },
     "xai": {

@@ -124,8 +124,12 @@ class App:
     # -- system prompt (shared by CLI chat and the desktop client) -----
     def system_prompt(self) -> str:
         from .core.prompt import PromptContext
+        # A configured master prompt overrides the built-in identity so the
+        # model answers per the user's own persona (e.g. never reveals the
+        # underlying model when asked "who are you").
+        master = (self.config.master_prompt or "").strip() or DEFAULT_IDENTITY
         ctx = PromptContext(
-            master_prompt=DEFAULT_IDENTITY,
+            master_prompt=master,
             skill_index=self.skills.index(),
             context_text=load_context_file(self.config.root),
             memory_text=self.memory.shared_text(),
@@ -344,8 +348,37 @@ def cmd_provider(app: App, args) -> int:
         return 0
     if args.action == "test":
         return asyncio.run(_provider_test_async(app, args))
+    if args.action == "discover":
+        return _provider_discover(app)
     console.print("[red]unknown provider action[/]")
     return 1
+
+
+def _provider_discover(app: App) -> int:
+    """Probe local runtimes (Ollama) and list what is installed."""
+    summary = app.providers.discover_local(timeout=4.0)
+    if not summary:
+        console.print("[yellow]no local providers configured[/]")
+        return 0
+    for pid, info in summary.items():
+        if not info.get("running"):
+            console.print(f"[yellow]![/] {pid} not running "
+                          f"[dim]{info.get('error','')}[/]")
+            continue
+        console.print(f"[green]✓[/] {pid} — {info['count']} model(s) found "
+                      f"[dim]{info.get('url','')}[/]")
+        table = Table(header_style="bold cyan", show_lines=False)
+        table.add_column("model")
+        table.add_column("params", justify="right")
+        table.add_column("ctx", justify="right")
+        table.add_column("size", justify="right")
+        for m in info.get("models", []):
+            size = m.get("size_bytes") or 0
+            size_s = f"{size/1e9:.1f} GB" if size else "-"
+            table.add_row(m["id"], m.get("params") or "-",
+                          f"{m.get('context',0):,}", size_s)
+        console.print(table)
+    return 0
 
 
 def _print_providers(app: App) -> None:
@@ -356,14 +389,24 @@ def _print_providers(app: App) -> None:
     table.add_column("key")
     table.add_column("free")
     table.add_column("models", justify="right")
+    table.add_column("local", justify="right")
     for p in app.providers.enabled():
-        key = "[green]✓[/]" if p.key_present else (
-            f"[dim]{p.api_key_env}[/]" if p.api_key_env else "-")
+        if p.local:
+            key = "[green]not needed[/]"
+        elif p.key_present:
+            key = "[green]✓[/]"
+        else:
+            key = f"[dim]{p.api_key_env}[/]" if p.api_key_env else "-"
+        disc = sum(1 for m in p.models if m.discovered)
+        local_s = f"[green]{disc}[/]" if disc else (
+            "[dim]-[/]" if p.local else "")
         table.add_row(p.id, p.name, p.api, key,
-                      "yes" if p.free_tier else "-", str(len(p.models)))
+                      "yes" if p.free_tier else "-", str(len(p.models)),
+                      local_s)
     console.print(table)
     console.print("[dim]get free keys: see .env.example · "
-                  "test with: aisha provider test[/]")
+                  "test with: aisha provider test · "
+                  "scan local runtimes: aisha provider discover[/]")
 
 
 async def _provider_test_async(app: App, args) -> int:
@@ -407,12 +450,23 @@ def cmd_model(app: App, args) -> int:
     table.add_column("ctx", justify="right")
     table.add_column("free")
     table.add_column("tools")
+    table.add_column("src")
     rows = app.providers.list_models(args.provider, free_only=args.free)
+    if getattr(args, "local", False):
+        rows = [(p, m) for p, m in rows if m.discovered]
     for p, m in rows:
+        if m.discovered:
+            src = "[green]local[/]"
+        elif p.local:
+            src = "[dim]catalog[/]"
+        else:
+            src = ""
         table.add_row(p.id, m.id, f"{m.context // 1000}k",
                       "[green]yes[/]" if m.free else "",
-                      "✓" if m.tools else "")
+                      "✓" if m.tools else "", src)
     console.print(table)
+    if not getattr(args, "local", False):
+        console.print("[dim]scan local runtimes: aisha provider discover[/]")
     return 0
 
 
@@ -731,6 +785,76 @@ def cmd_memory(app: App, args) -> int:
             title = "shared memory (read-only for bots)"
         console.print(Panel(text or "(empty)", title=title))
         return 0
+    if args.action == "vector":
+        return _cmd_vector(app, args)
+    return 1
+
+
+def _cmd_vector(app: App, args) -> int:
+    """`aisha memory vector status|install|sync|search|clear` (ChromaDB RAG)."""
+    from .core.harness_sync import sync_all
+    from .core.vector_memory import (
+        VectorMemory, chroma_status, install_status, start_install)
+
+    vact = getattr(args, "vaction", "status") or "status"
+    installed, version = chroma_status()
+
+    if vact == "install":
+        if installed:
+            console.print(f"[green]✓[/] chromadb {version} already installed")
+            return 0
+        status = start_install(app.config)
+        log = app.config.data_dir / "chroma-install.log"
+        console.print(f"[yellow]·[/] installing chromadb in background "
+                      f"(state: {status['state']})\n  log: {log}")
+        return 0
+
+    if not installed:
+        console.print("[red]chromadb is not installed[/] — "
+                      "run: [cyan]aisha memory vector install[/]")
+        return 1
+
+    vm = VectorMemory(app.config)
+    if vact == "status":
+        st = vm.status()
+        console.print(Panel.fit(
+            f"chromadb: [green]✓[/] {st.get('version')}\n"
+            f"enabled: {'yes' if st.get('enabled') else 'no'}\n"
+            f"path: {st.get('path')}\n"
+            f"vectors: {st.get('count')}\n"
+            f"harnesses: "
+            + (", ".join(f"{k}={v}" for k, v in
+                         (app.config.harness or {}).items()) or "none"),
+            title="vector memory", border_style="blue"))
+        return 0
+    if vact == "sync":
+        res = sync_all(vm, app.config, tuple(app.manager.bots))
+        console.print(f"[green]✓[/] ingested {res['added']} file(s) "
+                      f"({res['skipped']} skipped) → {res['total']} vectors")
+        for s in res["sources"]:
+            console.print(f"  [dim]source: {s}[/]")
+        for e in res["errors"]:
+            console.print(f"  [yellow]! {e}[/]")
+        return 0
+    if vact == "search":
+        query = (args.query or "").strip()
+        if not query:
+            console.print("[red]query required[/]")
+            return 1
+        hits = vm.search(query, k=getattr(args, "top", 5))
+        if not hits:
+            console.print("[dim]no results[/]")
+            return 0
+        for h in hits:
+            console.print(f"[cyan]{h['score']:.0%}[/] [dim]{h['source']}[/] "
+                          f"{h['text'][:200]}")
+        return 0
+    if vact == "clear":
+        ok = vm.clear()
+        console.print("[green]✓[/] vector store cleared" if ok
+                      else "[red]failed to clear[/]")
+        return 0 if ok else 1
+    console.print(f"[red]unknown vector action '{vact}'[/]")
     return 1
 
 
@@ -794,6 +918,23 @@ def cmd_serve(app: App, args) -> int:
     lan = bool(getattr(args, "lan", False))
     host = "0.0.0.0" if lan else args.host
     require_auth = lan or host not in ("127.0.0.1", "localhost")
+
+    # Discover local models (Ollama etc.) so the model picker shows what is
+    # really installed — not just the static catalog guesses.
+    try:
+        found = app.providers.discover_local(timeout=3.0)
+        for pid, info in found.items():
+            if info.get("running"):
+                console.print(
+                    f"[green]✓[/] {pid}: {info['count']} local model(s) discovered"
+                    + ("" if not info.get("error") else f" [dim]{info['error']}[/]"))
+            else:
+                console.print(
+                    f"[yellow]![/] {pid} not running"
+                    f" [dim]{info.get('error','')}[/]")
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[yellow]![/] local model discovery failed: {exc}")
+
     server = WebUIServer(app, host=host, port=args.port,
                          require_auth=require_auth)
     url = server.start()
@@ -1006,6 +1147,7 @@ def build_parser() -> argparse.ArgumentParser:
     pt = pr_sub.add_parser("test")
     pt.add_argument("providers", nargs="*")
     pt.add_argument("--free", action="store_true", help="only free-tier")
+    pr_sub.add_parser("discover", help="scan local runtimes (Ollama) for models")
     pr.set_defaults(func=cmd_provider, action="list")
 
     mo = sub.add_parser("model", help="model catalog")
@@ -1013,6 +1155,8 @@ def build_parser() -> argparse.ArgumentParser:
     ml = mo_sub.add_parser("list")
     ml.add_argument("--provider")
     ml.add_argument("--free", action="store_true")
+    ml.add_argument("--local", action="store_true",
+                    help="only models discovered on a local runtime")
     ms = mo_sub.add_parser("set")
     ms.add_argument("ref", help="provider:model")
     mo.set_defaults(func=cmd_model, action="list")
@@ -1074,6 +1218,12 @@ def build_parser() -> argparse.ArgumentParser:
     ma.add_argument("--text", default=None)
     msh = me_sub.add_parser("show")
     msh.add_argument("--bot")
+    mvec = me_sub.add_parser("vector", help="ChromaDB vector memory (RAG)")
+    mvec.add_argument("vaction",
+                      choices=["status", "install", "sync", "search", "clear"],
+                      nargs="?", default="status")
+    mvec.add_argument("query", nargs="?", default=None)
+    mvec.add_argument("-k", "--top", type=int, default=5)
     me.set_defaults(func=cmd_memory, action="show")
 
     se = sub.add_parser("search", help="FTS search over session history")

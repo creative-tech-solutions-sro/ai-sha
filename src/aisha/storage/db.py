@@ -109,6 +109,31 @@ class Database:
                 self._fts = True
             except sqlite3.OperationalError:
                 self._fts = False
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Additive schema migrations for existing databases."""
+        try:
+            cols = {r["name"] for r in
+                    self._conn.execute("PRAGMA table_info(cron_jobs)").fetchall()}
+            if "model" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE cron_jobs ADD COLUMN model TEXT NOT NULL DEFAULT ''")
+            if "last_status" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE cron_jobs ADD COLUMN last_status TEXT NOT NULL DEFAULT ''")
+            if "last_result" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE cron_jobs ADD COLUMN last_result TEXT NOT NULL DEFAULT ''")
+            if "runs" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE cron_jobs ADD COLUMN runs INTEGER NOT NULL DEFAULT 0")
+            if "failures" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE cron_jobs ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
+            self._conn.commit()
+        except sqlite3.OperationalError:
+            pass
 
     # -- sessions -------------------------------------------------------
     def create_session(self, bot: str = "", channel: str = "", title: str = "") -> str:
@@ -304,13 +329,15 @@ class Database:
 
     # -- cron ------------------------------------------------------------
     def add_job(self, bot: str, schedule: str, prompt: str,
-                deliver_to: str = "", next_run: str | None = None) -> str:
+                deliver_to: str = "", next_run: str | None = None,
+                model: str = "") -> str:
         jid = _id()
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO cron_jobs(id, bot, schedule, prompt, deliver_to,"
-                " next_run, created_at) VALUES(?,?,?,?,?,?,?)",
-                (jid, bot, schedule, prompt, deliver_to, next_run, _now()))
+                " next_run, created_at, model) VALUES(?,?,?,?,?,?,?,?)",
+                (jid, bot, schedule, prompt, deliver_to, next_run, _now(),
+                 model or ""))
         return jid
 
     def list_jobs(self, enabled_only: bool = False) -> list[dict]:
@@ -334,6 +361,22 @@ class Database:
             self._conn.execute(
                 "UPDATE cron_jobs SET next_run=?, last_run=COALESCE(?, last_run)"
                 " WHERE id=?", (next_run, last_run, job_id))
+
+    def set_job_model(self, job_id: str, model: str) -> None:
+        """Bind a specific model to a cron job (empty = auto by size)."""
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE cron_jobs SET model=? WHERE id=?",
+                               (model or "", job_id))
+
+    def mark_job_result(self, job_id: str, status: str,
+                        result: str = "") -> None:
+        """Record the outcome of a cron run (ok / failed) + counters."""
+        ok = 1 if status == "ok" else 0
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE cron_jobs SET last_status=?, last_result=?,"
+                " runs=runs+1, failures=failures+? WHERE id=?",
+                (status, (result or "")[:4000], 0 if ok else 1, job_id))
 
     def delete_job(self, job_id: str) -> None:
         with self._lock, self._conn:
