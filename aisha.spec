@@ -12,9 +12,9 @@ ROOT = os.path.abspath(os.getcwd())
 
 
 def _data(rel, dest):
-    """Include a data file only when it exists (CI has no .env)."""
+    """Include a data file/dir only when it exists (CI has no .env)."""
     src = os.path.join(ROOT, rel)
-    return (rel, dest) if os.path.isfile(src) else None
+    return (rel, dest) if os.path.exists(src) else None
 
 
 DATAS = [

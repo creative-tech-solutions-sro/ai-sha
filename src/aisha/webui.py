@@ -79,7 +79,18 @@ from .core.ui import (DevPreviewManager, spin_up_dev_preview,
                       get_preview_manager)
 from .core.browser import attach_browser_engine, get_browser_engine
 
-ASSETS = Path(__file__).parent / "assets" / "webui"
+def _webui_assets() -> Path:
+    """Locate the bundled web UI — works from source and from a PyInstaller exe."""
+    import sys as _sys
+    meipass = getattr(_sys, "_MEIPASS", None)
+    if meipass:
+        p = Path(meipass) / "aisha" / "assets" / "webui"
+        if (p / "index.html").is_file():
+            return p
+    return Path(__file__).parent / "assets" / "webui"
+
+
+ASSETS = _webui_assets()
 DEFAULT_PORT = 8756
 MAX_BODY = 1 << 20              # 1 MiB request cap
 APPROVAL_TIMEOUT = 180.0        # seconds a pending approval blocks a turn
