@@ -3048,16 +3048,20 @@ function renderBackbones(){
         ${b.connected?`<span class="chip ok">connected</span>`:""}</h3>
       <p>${b.routes.length? "routes: "+b.routes.map(esc).join(", ") : "fallback only"}</p>
       ${b.connected?`<p style="font-size:12px;color:var(--muted);word-break:break-all">harness: ${esc(b.harness_path)} · ${b.agents||0} agent(s)</p>`:""}
-      <div class="row"><span class="chip" id="bv-${esc(b.id)}"></span></div>
+      <div class="row"><span class="chip" id="bv-${esc(b.id)}"></span>
+        ${b.remote_supported?`<span class="chip ${b.remote&&b.remote.logged_in?"ok":""}" id="br-${esc(b.id)}">${b.remote&&b.remote.url?`remote: ${esc(b.remote.url)}${b.remote.logged_in?" · "+esc(b.remote.user||"logged in"):" · logged out"}`:"remote: not configured"}</span>`:""}
+      </div>
       <div class="foot">
         <button class="btn ghost small" data-bb="${esc(b.id)}">Check</button>
         <button class="btn small" data-connect="${esc(b.id)}">${b.connected?"Reconnect":"Connect"}</button>
         ${b.connected?`<button class="btn ghost small" data-sync="${esc(b.id)}" title="import agents (soul, skills, memory)">Sync agents</button>`:""}
+        ${b.remote_supported?`<button class="btn ghost small" data-remote="${esc(b.id)}" title="log in to the remote admin endpoint (e.g. Hermes dashboard on admin IP :9119)">${b.remote&&b.remote.url?"Remote…":"Remote login"}</button>`:""}
       </div>
     </div>`).join("");
   g.querySelectorAll("[data-bb]").forEach(b=>b.onclick=()=>testBackbones());
   g.querySelectorAll("[data-connect]").forEach(b=>b.onclick=()=>connectBackbone(b.dataset.connect));
   g.querySelectorAll("[data-sync]").forEach(b=>b.onclick=()=>openSyncModal(b.dataset.sync));
+  g.querySelectorAll("[data-remote]").forEach(b=>b.onclick=()=>remoteLoginModal(b.dataset.remote));
 }
 $("bbTest").onclick = () => testBackbones();
 async function testBackbones(){
@@ -3067,6 +3071,13 @@ async function testBackbones(){
     for(const r of results){
       const d = $("bd-"+r.id); if(d) d.className = "dot " + (r.ok?"ok":"bad");
       const v = $("bv-"+r.id); if(v){ v.textContent = r.ok? (r.version||"connected") : (r.detail||"down").slice(0,40); v.className="chip "+(r.ok?"ok":""); }
+      const rc = $("br-"+r.id);
+      if(rc && r.remote){
+        rc.textContent = r.remote.url
+          ? `remote: ${r.remote.url}${r.remote.logged_in?" · "+(r.remote.user||"logged in"):" · logged out"}`
+          : "remote: not configured";
+        rc.className = "chip " + (r.remote.logged_in?"ok":"");
+      }
     }
   }catch(e){ toast("Health check failed", e.message, "err"); }
   $("bbTest").disabled = false; $("bbTest").textContent = "Check health";
@@ -3102,6 +3113,67 @@ async function connectBackbone(id){
     }catch(e){
       $("hbMsg").textContent = e.message;
       btn.disabled = false; btn.textContent = "Connect";
+    }
+  };
+}
+
+/* remote admin login (e.g. hermes dashboard on admin IP, port 9119) */
+async function remoteLoginModal(id){
+  const b = (S.backbones||[]).find(x=>x.id===id) || {};
+  const r = b.remote || {};
+  const slot = $("modalSlot");
+  let presetUrl = r.url || "";
+  let presetIp = "", presetPort = 9119;
+  if (presetUrl){
+    try{ const u = new URL(presetUrl); presetIp = u.hostname; presetPort = u.port || 9119; presetUrl = ""; }
+    catch(e){ presetIp = presetUrl; }
+  }
+  slot.innerHTML = `<div class="overlay"><div class="modal">
+    <h3>Remote admin login — ${esc(id)}</h3>
+    <div style="font-size:12px;color:var(--muted)">Log in to the remote harness admin endpoint with username &amp; password — not only the local agent. Hermes: its dashboard on the admin IP, port 9119 (POST /auth/password-login).</div>
+    <div class="row" style="margin-top:10px;gap:8px">
+      <input class="field mono" id="rlIp" placeholder="admin IP / host" value="${esc(presetIp)}" style="flex:1;font-size:12.5px">
+      <input class="field mono" id="rlPort" type="number" value="${presetPort}" title="port" style="width:84px;font-size:12.5px">
+    </div>
+    <input class="field mono" id="rlUrl" placeholder="or full URL, e.g. http://100.72.70.77:9119 (overrides IP+port)" value="${esc(presetUrl)}" style="width:100%;margin-top:8px;font-size:12.5px">
+    <input class="field" id="rlUser" placeholder="username" style="width:100%;margin-top:8px;font-size:12.5px">
+    <input class="field" id="rlPass" type="password" placeholder="password" style="width:100%;margin-top:8px;font-size:12.5px">
+    <div id="rlMsg" style="font-size:12px;color:var(--err);margin-top:8px;min-height:16px"></div>
+    <div class="acts">
+      <button class="btn ghost" id="rlCancel">Cancel</button>
+      ${r.url?`<button class="btn ghost" id="rlOut">Log out</button>`:""}
+      <button class="btn" id="rlGo">Log in</button>
+    </div></div></div>`;
+  const close = ()=>{ slot.innerHTML=""; document.onkeydown=null; };
+  $("rlCancel").onclick = close;
+  slot.querySelector(".overlay").onclick = e=>{ if(e.target.classList.contains("overlay")) close(); };
+  document.onkeydown = e=>{ if(e.key==="Escape"){ close(); } };
+  const outBtn = $("rlOut");
+  if (outBtn) outBtn.onclick = async ()=>{
+    outBtn.disabled = true;
+    try{
+      await api("/api/backbone/logout", {method:"POST", body:JSON.stringify({id})});
+      toast("Logged out", "remote admin session cleared", "ok");
+      close(); await loadState(); renderBackbones();
+    }catch(e){ $("rlMsg").textContent = e.message; outBtn.disabled = false; }
+  };
+  $("rlGo").onclick = async ()=>{
+    const btn = $("rlGo");
+    btn.disabled = true; btn.innerHTML = `<span class="spin"></span> logging in`;
+    try{
+      const r = await api("/api/backbone/login", {method:"POST", body:JSON.stringify({
+        id,
+        url: ($("rlUrl").value||"").trim() || undefined,
+        ip: ($("rlIp").value||"").trim() || undefined,
+        port: parseInt($("rlPort").value||"9119", 10),
+        username: ($("rlUser").value||"").trim(),
+        password: $("rlPass").value,
+      })});
+      toast("Logged in", `${r.user||""} @ ${r.url}`, "ok");
+      close(); await loadState(); renderBackbones();
+    }catch(e){
+      $("rlMsg").textContent = e.message;
+      btn.disabled = false; btn.textContent = "Log in";
     }
   };
 }

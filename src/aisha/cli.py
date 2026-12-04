@@ -732,7 +732,122 @@ def cmd_backbones(app: App, args) -> int:
         return 0
     if args.action == "test":
         return asyncio.run(_backbone_test_async(app, args))
+    if args.action == "login":
+        return asyncio.run(_backbone_login_async(app, args))
+    if args.action == "logout":
+        return asyncio.run(_backbone_logout_async(app, args))
     return 1
+
+
+async def _backbone_login_async(app: App, args) -> int:
+    """`aisha backbones login hermes --ip <admin-ip> [--port 9119] -u user -p pw`
+
+    Logs in to a remote Hermes dashboard/admin endpoint (default port 9119)
+    with username/password and persists the admin_* options to aisha.toml.
+    """
+    from .core.toml_edit import set_toml_key
+
+    name = (args.name or "hermes").strip().lower()
+    router = app.router()
+    bb = router.backbones.get(name)
+    if bb is None:
+        console.print(f"[red]unknown backbone '{name}'[/] "
+                      f"(known: {', '.join(router.backbones)})")
+        return 1
+    if not hasattr(bb, "remote_login"):
+        console.print(f"[red]backbone '{name}' has no remote admin login[/]")
+        return 1
+
+    url = (getattr(args, "url", None) or "").strip()
+    if not url:
+        ip = (getattr(args, "ip", None) or "").strip()
+        if ip:
+            if "://" not in ip:
+                ip = "http://" + ip
+            port = int(getattr(args, "port", 9119) or 9119)
+            from urllib.parse import urlparse
+            if urlparse(ip).port is None:
+                ip = f"{ip.rstrip('/')}:{port}"
+            url = ip.rstrip("/")
+    username = (getattr(args, "username", None) or "").strip()
+    password = getattr(args, "password", None)
+    if not username:
+        username = (input("admin username: ") or "").strip()
+    if password is None:
+        password = os.environ.get("HERMES_ADMIN_PASSWORD")
+        if not password:
+            import getpass
+            password = getpass.getpass("admin password: ")
+    if not url:
+        console.print("[red]--url or --ip is required[/]")
+        return 1
+
+    with console.status(f"[dim]logging in to {url} …[/]"):
+        res = await bb.remote_login(url=url, username=username,
+                                    password=password)
+    if not res.get("ok"):
+        console.print(f"[red]login failed:[/] {res.get('error', res)}")
+        return 1
+
+    # persist admin_* options into [backbones.<name>.options] in aisha.toml
+    table = f"backbones.{name}.options"
+    toml_path = app.config.root / "aisha.toml"
+    try:
+        set_toml_key(toml_path, table, "admin_url", res["url"])
+        set_toml_key(toml_path, table, "admin_username", username)
+        if password:
+            set_toml_key(toml_path, table, "admin_password", password)
+        # keep the in-memory config in sync + force router rebuild
+        bcfg = app.config.backbones.setdefault(
+            name, type("B", (), {"id": name, "enabled": True,
+                                "command": [], "url": None,
+                                "options": {}})())
+        bcfg.options = dict(getattr(bcfg, "options", {}) or {})
+        bcfg.options["admin_url"] = res["url"]
+        bcfg.options["admin_username"] = username
+        if password:
+            bcfg.options["admin_password"] = password
+        app._router = None
+    except Exception as exc:  # noqa: BLE001 — login itself succeeded
+        console.print(f"[yellow]logged in, but could not persist to "
+                      f"aisha.toml: {exc}[/]")
+    console.print(Panel(
+        f"[green]✓[/] logged in to [cyan]{res['url']}[/] as "
+        f"[bold]{res.get('user', username)}[/]\n"
+        f"[dim]credentials saved to aisha.toml [{table}] "
+        f"(session cached in data_dir; override password with "
+        f"HERMES_ADMIN_PASSWORD env)[/]",
+        title=f"{name} remote admin", border_style="green"))
+    return 0
+
+
+async def _backbone_logout_async(app: App, args) -> int:
+    from .core.toml_edit import delete_toml_key
+
+    name = (args.name or "hermes").strip().lower()
+    router = app.router()
+    bb = router.backbones.get(name)
+    if bb is None or not hasattr(bb, "remote_logout"):
+        console.print(f"[red]backbone '{name}' has no remote admin login[/]")
+        return 1
+    await bb.remote_logout()
+    table = f"backbones.{name}.options"
+    toml_path = app.config.root / "aisha.toml"
+    removed = []
+    for key in ("admin_url", "admin_ip", "admin_port", "admin_username",
+                "admin_password", "admin_provider"):
+        if delete_toml_key(toml_path, table, key):
+            removed.append(key)
+    bcfg = (app.config.backbones or {}).get(name)
+    if bcfg is not None:
+        for key in ("admin_url", "admin_ip", "admin_port", "admin_username",
+                    "admin_password", "admin_provider"):
+            (bcfg.options or {}).pop(key, None)
+        app._router = None
+    console.print(f"[green]✓[/] logged out of {name} remote admin"
+                  + (f" (removed {', '.join(removed)} from aisha.toml)"
+                     if removed else ""))
+    return 0
 
 
 async def _backbone_test_async(app: App, args) -> int:
@@ -1207,6 +1322,21 @@ def build_parser() -> argparse.ArgumentParser:
     bb_sub.add_parser("list")
     bt2 = bb_sub.add_parser("test")
     bt2.add_argument("names", nargs="*")
+    bl = bb_sub.add_parser("login", help="log in to a backbone's remote admin "
+                           "endpoint (hermes: dashboard on admin IP :9119 "
+                           "with username/password)")
+    bl.add_argument("name", nargs="?", default="hermes")
+    bl.add_argument("--url", default=None,
+                    help="full admin URL, e.g. http://100.72.70.77:9119")
+    bl.add_argument("--ip", default=None, help="admin IP/host (with --port)")
+    bl.add_argument("--port", type=int, default=9119,
+                    help="admin dashboard port (default 9119)")
+    bl.add_argument("-u", "--username", default=None)
+    bl.add_argument("-p", "--password", default=None,
+                    help="omit to read HERMES_ADMIN_PASSWORD or prompt")
+    bo = bb_sub.add_parser("logout", help="log out of the remote admin session "
+                           "and clear saved admin_* options")
+    bo.add_argument("name", nargs="?", default="hermes")
     bb.set_defaults(func=cmd_backbones, action="list")
 
     me = sub.add_parser("memory", help="memory management")

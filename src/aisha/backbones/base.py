@@ -15,6 +15,8 @@ class Health:
     detail: str = ""
     version: str = ""
     url: str = ""
+    # optional extra info (e.g. remote admin login state for hermes)
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

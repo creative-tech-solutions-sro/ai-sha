@@ -17,10 +17,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import tempfile
+import urllib.error
+import urllib.request
 from collections.abc import AsyncIterator
 from pathlib import Path
+from urllib.parse import urlparse
 
 from ..core.events import (
     ErrorEvent,
@@ -66,12 +70,36 @@ class HermesBackbone:
         # so model forwarding is opt-in: options.pass_model = true
         self._pass_model = bool(opts.get("pass_model", False))
         self._working_template: list[str] | None = None
+        # -- remote admin login ([backbones.hermes.options]) ----------------
+        # admin_url = "http://<admin-ip>:9119"   (or admin_ip + admin_port)
+        # admin_username / admin_password (env HERMES_ADMIN_PASSWORD wins)
+        # admin_provider = "basic" (dashboard password-login provider)
+        self.admin_url = self._resolve_admin_url(opts)
+        self.admin_username = str(opts.get("admin_username") or "")
+        self.admin_password = (os.environ.get("HERMES_ADMIN_PASSWORD")
+                               or str(opts.get("admin_password") or ""))
+        self.admin_provider = str(opts.get("admin_provider") or "basic")
+        self._remote: dict | None = None   # cached admin session
+
+    @staticmethod
+    def _resolve_admin_url(opts: dict) -> str:
+        url = str(opts.get("admin_url") or "").strip()
+        if url:
+            return url.rstrip("/")
+        ip = str(opts.get("admin_ip") or "").strip()
+        if not ip:
+            return ""
+        if "://" not in ip:
+            ip = "http://" + ip
+        port = int(opts.get("admin_port") or 9119)
+        if urlparse(ip).port is None:
+            ip = f"{ip.rstrip('/')}:{port}"
+        return ip.rstrip("/")
 
     def _binary(self) -> str | None:
         return shutil.which(self._cmd[0])
 
     def _env(self) -> dict[str, str]:
-        import os
         env = {**os.environ, **{k: str(v) for k, v in
                                 (self.config.env or {}).items()}}
         mode = getattr(getattr(self.config, "approval", None), "mode", "dangerous")
@@ -81,12 +109,225 @@ class HermesBackbone:
         return env
 
     # ------------------------------------------------------------------
+    # remote admin login — Hermes dashboard on the admin box (default
+    # port 9119), username/password via POST /auth/password-login
+    # (provider "basic"), session cookies verified with GET /api/auth/me.
+    # ------------------------------------------------------------------
+
+    def _session_path(self) -> Path:
+        return Path(self.config.data_dir) / "backbone-hermes-remote.json"
+
+    @staticmethod
+    def _parse_set_cookies(headers) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for h in headers.get_all("Set-Cookie") or []:
+            first = h.split(";", 1)[0].strip()
+            if "=" in first:
+                k, v = first.split("=", 1)
+                if k.strip():
+                    out[k.strip()] = v.strip()
+        return out
+
+    @staticmethod
+    def _cookie_header(cookies: dict[str, str]) -> str:
+        return "; ".join(f"{k}={v}" for k, v in cookies.items())
+
+    def _remote_request(self, base: str, path: str, cookies: dict[str, str],
+                        payload: dict | None, timeout: float):
+        """One HTTP call against the remote dashboard. Returns (status, body)."""
+        url = base.rstrip("/") + path
+        data = None
+        headers = {"Accept": "application/json"}
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if cookies:
+            headers["Cookie"] = self._cookie_header(cookies)
+        req = urllib.request.Request(url, data=data, headers=headers,
+                                     method="POST" if data is not None
+                                     else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace"), \
+                    self._parse_set_cookies(resp.headers)
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", "replace")[:200]
+            except Exception:  # noqa: BLE001
+                pass
+            return exc.code, body, {}
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            return 0, f"{type(exc).__name__}: {exc}", {}
+
+    def _load_remote_session(self) -> dict | None:
+        if self._remote is not None:
+            return self._remote
+        path = self._session_path()
+        try:
+            if path.is_file():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("cookies"):
+                    self._remote = data
+        except (ValueError, OSError):
+            pass
+        return self._remote
+
+    def _save_remote_session(self) -> None:
+        path = self._session_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(self._remote or {}, indent=2),
+                            encoding="utf-8")
+            try:
+                path.chmod(0o600)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    def _remote_login_sync(self, base: str, provider: str, username: str,
+                           password: str, timeout: float) -> dict:
+        code, body, set_cookies = self._remote_request(
+            base, "/auth/password-login",
+            {}, {"provider": provider, "username": username,
+                 "password": password}, timeout)
+        if code != 200:
+            return {"ok": False, "url": base,
+                    "error": f"login HTTP {code}: {body[:120]}" if code
+                    else body[:160]}
+        cookies = set_cookies
+        if not cookies.get("hermes_session_at"):
+            # some builds only answer via the JSON body; still try /me
+            pass
+        me_code, me_body, _ = self._remote_request(
+            base, "/api/auth/me", cookies, None, timeout)
+        user = username
+        if me_code == 200:
+            try:
+                me = json.loads(me_body or "{}")
+                user = (me.get("user") or {}).get("username") \
+                    or me.get("username") or username
+            except ValueError:
+                pass
+        elif me_code != 401:
+            return {"ok": False, "url": base,
+                    "error": f"/api/auth/me HTTP {me_code}: {me_body[:120]}"}
+        self._remote = {"url": base, "user": user, "provider": provider,
+                        "cookies": cookies}
+        self._save_remote_session()
+        return {"ok": True, "url": base, "user": user, "provider": provider,
+                "logged_in": True}
+
+    async def remote_login(self, url: str | None = None,
+                           username: str | None = None,
+                           password: str | None = None,
+                           provider: str | None = None,
+                           timeout: float = 15.0) -> dict:
+        """Log in to a remote Hermes dashboard/admin endpoint.
+
+        Falls back to the configured admin_* options when args are omitted.
+        On success the session cookies are cached (and persisted under
+        <data_dir>/backbone-hermes-remote.json, mode 0600).
+        """
+        base = (url or self.admin_url or "").strip().rstrip("/")
+        if base and "://" not in base:
+            base = "http://" + base
+        user = (username if username is not None else self.admin_username).strip()
+        pw = password if password is not None else self.admin_password
+        prov = provider or self.admin_provider or "basic"
+        if not base:
+            return {"ok": False, "error": "no admin URL — pass --url/--ip "
+                                          "or set admin_url in aisha.toml"}
+        if not user or not pw:
+            return {"ok": False, "url": base,
+                    "error": "username and password required "
+                             "(args, options, or HERMES_ADMIN_PASSWORD env)"}
+        # remember what we logged in with (in-memory; toml persist is the
+        # caller's job via core.toml_edit)
+        self.admin_url, self.admin_username, self.admin_password = \
+            base, user, pw
+        self.admin_provider = prov
+        return await asyncio.to_thread(self._remote_login_sync,
+                                       base, prov, user, pw, timeout)
+
+    async def remote_status(self, timeout: float = 8.0) -> dict:
+        """Check (or establish) the remote admin session."""
+        remote = self._load_remote_session()
+        if remote is None and self.admin_url and self.admin_username \
+                and self.admin_password:
+            return await self.remote_login(timeout=timeout)
+        if remote is None:
+            return {"supported": True, "url": self.admin_url, "logged_in": False,
+                    "user": ""}
+        base = str(remote.get("url") or self.admin_url or "").rstrip("/")
+        cookies = remote.get("cookies") or {}
+        code, body, _ = await asyncio.to_thread(
+            self._remote_request, base, "/api/auth/me", cookies, None, timeout)
+        if code == 200:
+            user = remote.get("user", "")
+            try:
+                me = json.loads(body or "{}")
+                user = (me.get("user") or {}).get("username") \
+                    or me.get("username") or user
+            except ValueError:
+                pass
+            remote["user"] = user
+            return {"supported": True, "url": base, "logged_in": True,
+                    "user": user}
+        if code == 401 and self.admin_username and self.admin_password:
+            # session expired — re-login with the configured credentials
+            return await self.remote_login(timeout=timeout)
+        return {"supported": True, "url": base, "logged_in": False,
+                "user": remote.get("user", ""),
+                "error": f"HTTP {code}" if code else body[:120]}
+
+    async def remote_logout(self, timeout: float = 8.0) -> dict:
+        """Log out of the remote dashboard and drop the cached session."""
+        remote = self._load_remote_session()
+        if remote:
+            base = str(remote.get("url") or self.admin_url or "").rstrip("/")
+            if base:
+                await asyncio.to_thread(
+                    self._remote_request, base, "/auth/logout",
+                    remote.get("cookies") or {}, {}, timeout)
+        self._remote = None
+        try:
+            self._session_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {"ok": True}
+
+    def remote_summary(self) -> dict:
+        """Cheap sync summary for /api/state (no network)."""
+        remote = self._load_remote_session()
+        return {"supported": True,
+                "url": (remote or {}).get("url") or self.admin_url,
+                "logged_in": bool(remote and remote.get("cookies")),
+                "user": (remote or {}).get("user", "")}
+
+    # ------------------------------------------------------------------
     async def health(self) -> Health:
         exe = self._binary()
+        remote: dict = {"supported": True, "url": self.admin_url,
+                        "logged_in": False, "user": ""}
+        if self.admin_url:
+            try:
+                remote = await self.remote_status()
+            except Exception as exc:  # noqa: BLE001
+                remote = {"supported": True, "url": self.admin_url,
+                          "logged_in": False, "user": "",
+                          "error": f"{type(exc).__name__}: {exc}"[:120]}
         if not exe:
-            return Health(ok=False,
-                          detail=f"'{self._cmd[0]}' not found on PATH "
-                                 f"(install: hermes-agent.nousresearch.com)")
+            detail = (f"'{self._cmd[0]}' not found on PATH "
+                      f"(install: hermes-agent.nousresearch.com)")
+            if remote.get("url"):
+                r = remote
+                detail += (f" · remote admin {r['url']}: "
+                           + (f"logged in as {r['user']}"
+                              if r.get("logged_in") else "not logged in"))
+            return Health(ok=bool(remote.get("logged_in")), detail=detail,
+                          url=remote.get("url") or "", extra={"remote": remote})
         try:
             proc = await asyncio.create_subprocess_exec(
                 exe, "--version",
@@ -95,11 +336,18 @@ class HermesBackbone:
                 env=self._env())
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
             version = (out.decode(errors="replace") or "").strip().splitlines()
-            return Health(ok=proc.returncode == 0,
+            detail = exe
+            if remote.get("url"):
+                detail += (f" · remote admin {remote['url']}: "
+                           + (f"logged in as {remote['user']}"
+                              if remote.get("logged_in") else "not logged in"))
+            return Health(ok=proc.returncode == 0, url=exe,
                           version=version[0] if version else "",
-                          detail=exe, url=exe)
+                          detail=detail, extra={"remote": remote})
         except (asyncio.TimeoutError, OSError) as exc:
-            return Health(ok=False, detail=str(exc))
+            return Health(ok=bool(remote.get("logged_in")), detail=str(exc),
+                          url=remote.get("url") or "",
+                          extra={"remote": remote})
 
     # ------------------------------------------------------------------
     def _model_args(self, ref: str | None) -> list[str]:
@@ -166,7 +414,12 @@ class HermesBackbone:
     async def stream(self, req: BackboneRequest) -> AsyncIterator[Event]:
         session_id = req.session_id or "aisha"
         if not self._binary():
-            yield ErrorEvent("hermes backbone: CLI not found on PATH")
+            remote = self._load_remote_session()
+            extra = ""
+            if remote and remote.get("url"):
+                extra = (f" (remote admin session at {remote['url']} is "
+                         f"login-only — install the CLI to run prompts)")
+            yield ErrorEvent("hermes backbone: CLI not found on PATH" + extra)
             yield RunFinished(reason="error", session_id=session_id)
             return
         try:

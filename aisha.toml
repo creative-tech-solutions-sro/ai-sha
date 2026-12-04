@@ -40,6 +40,14 @@ enabled = true                          # enable once the hermes CLI is installe
 # command = ["hermes"]
 # [backbones.hermes.options]
 # args_template = ["--prompt", "{prompt}"]
+# remote admin login — Hermes dashboard on the admin box, port 9119,
+# username/password (POST /auth/password-login). Also settable via:
+#   aisha backbones login hermes --ip 100.72.70.77 --port 9119 -u admin -p …
+# admin_url = "http://100.72.70.77:9119"   # or admin_ip + admin_port instead
+# admin_ip = "100.72.70.77"
+# admin_port = 9119
+# admin_username = "admin"
+# admin_password = "…"                     # or HERMES_ADMIN_PASSWORD env
 
 [backbones.odysseus]
 enabled = false                          # enable once an Odysseus workspace runs

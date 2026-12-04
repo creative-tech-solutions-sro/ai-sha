@@ -456,7 +456,11 @@ class WebUIServer:
                               "routes": routes.get(b.id, []),
                               "connected": bool(root),
                               "harness_path": root,
-                              "agents": agents})
+                              "agents": agents,
+                              "remote_supported": hasattr(b, "remote_login"),
+                              "remote": (b.remote_summary()
+                                         if hasattr(b, "remote_summary")
+                                         else None)})
         # Local providers never need a key — don't count them as credentials.
         keys = sum(1 for p in app.providers.enabled()
                    if p.key_present and not p.local)
@@ -1153,20 +1157,115 @@ class WebUIServer:
         router = self.app.router()
         out = []
         for name, bb in router.backbones.items():
+            remote = (bb.remote_summary() if hasattr(bb, "remote_summary")
+                      else None)
             try:
                 h = await bb.health()
-                out.append({"id": name, "ok": bool(h.ok),
-                            "version": h.version, "detail": h.detail[:200],
-                            "connected": bool((self.app.config.harness or {}).get(name)),
-                            "harness_path": (self.app.config.harness or {}).get(name, ""),
-                            })
+                row = {"id": name, "ok": bool(h.ok),
+                       "version": h.version, "detail": h.detail[:200],
+                       "connected": bool((self.app.config.harness or {}).get(name)),
+                       "harness_path": (self.app.config.harness or {}).get(name, ""),
+                       "extra": dict(getattr(h, "extra", {}) or {})}
+                if remote is not None:
+                    row["remote"] = remote
+                    if isinstance(row["extra"].get("remote"), dict):
+                        row["remote"] = row["extra"]["remote"]
+                out.append(row)
             except Exception as exc:  # noqa: BLE001
-                out.append({"id": name, "ok": False, "version": "",
-                            "detail": f"{type(exc).__name__}: {exc}"[:200],
-                            "connected": bool((self.app.config.harness or {}).get(name)),
-                            "harness_path": (self.app.config.harness or {}).get(name, ""),
-                            })
+                row = {"id": name, "ok": False, "version": "",
+                       "detail": f"{type(exc).__name__}: {exc}"[:200],
+                       "connected": bool((self.app.config.harness or {}).get(name)),
+                       "harness_path": (self.app.config.harness or {}).get(name, ""),
+                       "extra": {}}
+                if remote is not None:
+                    row["remote"] = remote
+                out.append(row)
         return {"results": out}
+
+    # -- remote admin login (e.g. hermes dashboard on admin IP :9119) ----
+    async def ep_backbone_login(self, body: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/backbone/login {id, url?/ip?/port?, username, password}."""
+        from .core.toml_edit import set_toml_key
+
+        name = str(body.get("id") or "").strip().lower()
+        if not name:
+            raise ValueError("missing backbone id")
+        bb = self.app.router().backbones.get(name)
+        if bb is None:
+            raise ValueError(f"unknown backbone '{name}'")
+        if not hasattr(bb, "remote_login"):
+            raise ValueError(f"backbone '{name}' has no remote admin login")
+
+        url = str(body.get("url") or "").strip()
+        if not url and str(body.get("ip") or "").strip():
+            ip = str(body["ip"]).strip()
+            if "://" not in ip:
+                ip = "http://" + ip
+            port = int(body.get("port") or 9119)
+            from urllib.parse import urlparse
+            if urlparse(ip).port is None:
+                ip = f"{ip.rstrip('/')}:{port}"
+            url = ip.rstrip("/")
+        username = str(body.get("username") or "").strip()
+        password = body.get("password")
+        if password is not None:
+            password = str(password)
+
+        res = await bb.remote_login(url=url or None,
+                                    username=username or None,
+                                    password=password)
+        if not res.get("ok"):
+            raise ValueError(str(res.get("error") or res))
+
+        # persist admin_* options into [backbones.<name>.options]
+        table = f"backbones.{name}.options"
+        toml_path = self.app.config.root / "aisha.toml"
+        set_toml_key(toml_path, table, "admin_url", res["url"])
+        if username:
+            set_toml_key(toml_path, table, "admin_username", username)
+        if password:
+            set_toml_key(toml_path, table, "admin_password", password)
+        bcfg = self.app.config.backbones.get(name)
+        if bcfg is not None:
+            bcfg.options = dict(bcfg.options or {})
+            bcfg.options["admin_url"] = res["url"]
+            if username:
+                bcfg.options["admin_username"] = username
+            if password:
+                bcfg.options["admin_password"] = password
+        try:
+            self.app._router = None  # force router rebuild with new options
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ok": True, "id": name, "url": res["url"],
+                "user": res.get("user", ""), "remote": bb.remote_summary()}
+
+    async def ep_backbone_logout(self, body: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/backbone/logout {id} — drop session + saved options."""
+        from .core.toml_edit import delete_toml_key
+
+        name = str(body.get("id") or "").strip().lower()
+        if not name:
+            raise ValueError("missing backbone id")
+        bb = self.app.router().backbones.get(name)
+        if bb is None or not hasattr(bb, "remote_logout"):
+            raise ValueError(f"backbone '{name}' has no remote admin login")
+        await bb.remote_logout()
+        table = f"backbones.{name}.options"
+        toml_path = self.app.config.root / "aisha.toml"
+        for key in ("admin_url", "admin_ip", "admin_port", "admin_username",
+                    "admin_password", "admin_provider"):
+            delete_toml_key(toml_path, table, key)
+        bcfg = (self.app.config.backbones or {}).get(name)
+        if bcfg is not None:
+            for key in ("admin_url", "admin_ip", "admin_port",
+                        "admin_username", "admin_password", "admin_provider"):
+                (bcfg.options or {}).pop(key, None)
+        try:
+            self.app._router = None
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ok": True, "id": name}
 
     # -- memory (ChromaDB vector RAG) --------------------------------------
     async def ep_memory_install(self) -> dict[str, Any]:
@@ -2564,6 +2663,20 @@ def _make_handler(uiserver: WebUIServer):
                         return self._json(
                             uiserver.call(uiserver.ep_backbone_connect(body),
                                           timeout=60.0))
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
+                if path == "/api/backbone/login":
+                    try:
+                        return self._json(
+                            uiserver.call(uiserver.ep_backbone_login(body),
+                                          timeout=45.0))
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
+                if path == "/api/backbone/logout":
+                    try:
+                        return self._json(
+                            uiserver.call(uiserver.ep_backbone_logout(body),
+                                          timeout=30.0))
                     except ValueError as exc:
                         return self._json({"error": str(exc)}, 400)
                 if path == "/api/memory/install":
