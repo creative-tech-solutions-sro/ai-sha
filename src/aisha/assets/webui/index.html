@@ -3196,11 +3196,13 @@ async function openSyncModal(harness){
   try{ data = await api("/api/harness/agents"); }
   catch(e){ $("smBody").textContent = "Failed: "+e.message; return; }
   const list = (data.agents||[]).filter(a=>!harness || a.harness===harness);
+  const remoteInfo = data.remote||{};
   const render = ()=>{
-    $("smBody").innerHTML = list.length ? list.map((a,i)=>`
+    $("smBody").innerHTML = (remoteInfo.url?`<div style="font-size:11.5px;color:var(--muted);margin-bottom:8px">🌐 remote hermes @ ${esc(remoteInfo.url)}${remoteInfo.logged_in?" (logged in as "+esc(remoteInfo.user||"?")+")":" (not logged in — profiles need Remote login)"}</div>`:"")
+      + (list.length ? list.map((a,i)=>`
       <div style="display:flex;gap:10px;align-items:flex-start;padding:8px;border:1px solid var(--stroke);border-radius:8px;margin-bottom:6px">
         <div style="flex:1;min-width:0">
-          <div><b>@${esc(a.name)}</b> <span class="chip">${esc(a.harness)}</span>${a.synced?'<span class="chip ok">imported</span>':""}</div>
+          <div><b>@${esc(a.name)}</b> <span class="chip">${esc(a.harness)}</span>${a.remote?'<span class="chip acc">🌐 remote profile</span>':""}${a.synced?'<span class="chip ok">imported</span>':""}</div>
           <div style="color:var(--muted);margin-top:2px">${esc(a.description||"")}</div>
           <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">
             ${(a.skills||[]).map(s=>`<span class="chip">⚙ ${esc(s)}</span>`).join("")}
@@ -3209,19 +3211,20 @@ async function openSyncModal(harness){
         </div>
         <button class="btn small" data-imp="${i}" ${a.synced?"disabled":""}>${a.synced?"✓":"Import"}</button>
       </div>`).join("")
-      : `<div>No harness agents found — connect a harness first (Backbones → Connect).</div>`;
+      : `<div>No harness agents found — connect a harness first (Backbones → Connect), or Remote login to list profiles from the remote harness.</div>`);
     $("smBody").querySelectorAll("[data-imp]").forEach(btn=>btn.onclick=async ()=>{
       btn.disabled = true;
-      await importAgents(harness, [list[+btn.dataset.imp].name], true);
+      const a = list[+btn.dataset.imp];
+      await importAgents(harness, [a.name], true, a.remote?true:undefined);
     });
   };
   render();
   $("smAll").onclick = ()=>importAgents(harness, null, false);
 }
-async function importAgents(harness, names, keepOpen){
+async function importAgents(harness, names, keepOpen, remote){
   try{
     const r = await api("/api/agents/sync", {method:"POST",
-      body:JSON.stringify({harness: harness||undefined, names: names||undefined})});
+      body:JSON.stringify({harness: harness||undefined, names: names||undefined, remote: remote||undefined})});
     const skipped = (r.skipped||[]).length;
     toast("Sync complete", `${r.count} imported${skipped?`, ${skipped} skipped (already exist)`:""}`,
       (r.errors||[]).length ? "err" : "ok");

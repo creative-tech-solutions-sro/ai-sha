@@ -1382,18 +1382,25 @@ class WebUIServer:
         except Exception:  # noqa: BLE001 — best effort persist
             pass
 
-    async def ep_harness_agents(self) -> dict[str, Any]:
-        """List agents discovered in every connected harness (sync preview)."""
+    async def _harness_agents_all(self) -> tuple[list[dict[str, Any]], dict]:
+        """Local harness agents + remote hermes profiles (logged-in admin).
+
+        Returns (agents, remote_info). Remote agents carry remote=True and
+        are shaped like discover_agents() output.
+        """
         from .core.harness_sync import discover_agents
 
         out: list[dict[str, Any]] = []
         known = set(getattr(self.app.manager, "bots", {}))
+        remote_info: dict[str, Any] = {"url": "", "logged_in": False,
+                                       "user": ""}
         for hid, root in (self.app.config.harness or {}).items():
             if not str(root).strip():
                 continue
             for a in discover_agents(Path(root)):
                 out.append({
                     "harness": hid,
+                    "remote": False,
                     "name": a["name"],
                     "description": a["description"],
                     "skills": a["skills"],
@@ -1402,36 +1409,102 @@ class WebUIServer:
                     "path": a["path"],
                     "synced": a["name"].lower() in known,
                 })
-        return {"agents": out, "harness": list(self.app.config.harness or {})}
+        # remote hermes profiles (admin dashboard on :9119)
+        try:
+            bb = self.app.router().backbones.get("hermes")
+        except Exception:  # noqa: BLE001
+            bb = None
+        if bb is not None and hasattr(bb, "remote_agents"):
+            try:
+                rs = bb.remote_summary()
+                remote_info = {"url": rs.get("url", ""),
+                               "logged_in": rs.get("logged_in", False),
+                               "user": rs.get("user", "")}
+                if rs.get("url"):
+                    for a in await bb.remote_agents():
+                        a = dict(a)
+                        a["harness"] = "hermes"
+                        a["synced"] = a["name"].lower() in known
+                        a["soul"] = a.get("soul", "")[:4000]
+                        out.append(a)
+            except Exception as exc:  # noqa: BLE001 — remote optional
+                remote_info["error"] = f"{type(exc).__name__}: {exc}"[:160]
+        return out, remote_info
+
+    async def ep_harness_agents(self) -> dict[str, Any]:
+        """List agents discovered in every connected harness (sync preview)."""
+        agents, remote = await self._harness_agents_all()
+        return {"agents": agents,
+                "harness": list(self.app.config.harness or {}),
+                "remote": remote}
 
     async def ep_agents_sync(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Import harness agents (SOUL.md + skills + memory) as AISHA bots."""
-        from .core.harness_sync import copy_agent_to_bot, discover_agents
+        """Import harness agents (SOUL.md + skills + memory) as AISHA bots.
+
+        Local harness roots are copied from disk; remote hermes profiles are
+        exported over the admin API (remote=true agents) and imported from
+        the payload. body.remote=true restricts to remote agents only.
+        """
+        from .core.harness_sync import (copy_agent_to_bot,
+                                        discover_agents, import_agent_payload)
 
         wanted_h = str(body.get("harness") or "").strip().lower()
         only = {str(n).strip().lower().lstrip("@")
                 for n in (body.get("names") or []) if str(n).strip()}
+        remote_only = bool(body.get("remote"))
         bots_dir = self.app.config.resolve(self.app.config.bots_dir)
         imported: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
         errors: list[str] = []
 
-        for hid, root in (self.app.config.harness or {}).items():
+        agents, _remote = await self._harness_agents_all()
+        hermes_bb = None
+        try:
+            hermes_bb = self.app.router().backbones.get("hermes")
+        except Exception:  # noqa: BLE001
+            hermes_bb = None
+
+        for agent in agents:
+            hid = str(agent.get("harness") or "")
             if wanted_h and hid != wanted_h:
                 continue
-            if not str(root).strip():
+            key = str(agent.get("name") or "").lower()
+            if only and key not in only:
                 continue
-            for agent in discover_agents(Path(root)):
-                key = agent["name"].lower()
-                if only and key not in only:
+            if bool(agent.get("remote")):
+                if remote_only is False and not only:
+                    pass  # "sync all" includes remote profiles too
+                if not (hermes_bb is not None
+                        and hasattr(hermes_bb, "remote_agent_export")):
+                    errors.append(f"{key}: remote export unavailable "
+                                  f"(log in first)")
                     continue
-                res = copy_agent_to_bot(agent, bots_dir, hid)
-                if res.get("ok"):
-                    imported.append(res)
-                elif res.get("error") == "bot already exists":
-                    skipped.append(res)
-                else:
-                    errors.append(res.get("error") or agent["name"])
+                try:
+                    payload = await hermes_bb.remote_agent_export(
+                        agent["name"])
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{key}: remote export failed: "
+                                  f"{type(exc).__name__}: {exc}"[:160])
+                    continue
+                res = import_agent_payload(payload, bots_dir, hid)
+            else:
+                if remote_only:
+                    continue
+                root = (self.app.config.harness or {}).get(hid, "")
+                if not str(root).strip():
+                    continue
+                full = discover_agents(Path(root))
+                match = next((a for a in full
+                              if a["name"].lower() == key), None)
+                if match is None:
+                    continue
+                res = copy_agent_to_bot(match, bots_dir, hid)
+            if res.get("ok"):
+                imported.append(res)
+            elif res.get("error") == "bot already exists":
+                skipped.append(res)
+            else:
+                errors.append(res.get("error") or agent.get("name"))
 
         if imported:
             self.app.manager.load()

@@ -264,21 +264,17 @@ def sync_all(vm: Any, config: Any, bot_names: Any = (),
             "errors": errors, "total": vm.count(), "harness": list(roots)}
 
 
-def copy_agent_to_bot(agent: dict[str, Any], bots_dir: Path,
-                      harness_id: str) -> dict[str, Any]:
-    """Import one harness agent as an AISHA bot directory.
-
-    Copies SOUL.md, skills/ and memory/. Existing bots are left untouched
-    unless they were previously synced from the same harness.
-    Returns {ok, name, created, path, error}.
-    """
-    raw = str(agent.get("name") or "").strip().lower()
-    name = re.sub(r"[^a-z0-9_-]", "-", raw)[:30].strip("-_")
+def _bot_name(raw: str) -> tuple[str, str | None]:
+    name = re.sub(r"[^a-z0-9_-]", "-", raw.strip().lower())[:30].strip("-_")
     if not _NAME_RE.match(name):
-        return {"ok": False, "name": raw, "created": False,
-                "error": f"invalid agent name '{agent.get('name')}'"}
+        return raw, f"invalid agent name '{raw}'"
+    return name, None
+
+
+def _prepare_bot_target(agent: dict[str, Any], bots_dir: Path,
+                        harness_id: str, name: str) -> dict | None:
+    """Return the error dict if the target bot exists and is not ours."""
     target = bots_dir / name
-    src = Path(str(agent.get("path") or ""))
     if target.exists():
         existing_toml = target / "bot.toml"
         already = False
@@ -287,21 +283,16 @@ def copy_agent_to_bot(agent: dict[str, Any], bots_dir: Path,
         if not already:
             return {"ok": False, "name": name, "created": False,
                     "error": "bot already exists"}
-        # re-sync: refresh soul + skills + memory below
     target.mkdir(parents=True, exist_ok=True)
+    return None
 
-    # soul
-    soul_name = str(agent.get("soul_file") or "SOUL.md")
-    soul_text = str(agent.get("soul") or "")
+
+def _write_soul_and_toml(target: Path, name: str, soul_name: str,
+                         soul_text: str, harness_id: str) -> None:
     (target / soul_name).write_text(
         (soul_text.rstrip() + "\n") if soul_text else "", encoding="utf-8")
-
-    # bot.toml (mark provenance so we can badge + re-sync later)
     toml_path = target / "bot.toml"
-    if toml_path.is_file():
-        toml_text = _read_text(toml_path)
-    else:
-        toml_text = ""
+    toml_text = _read_text(toml_path) if toml_path.is_file() else ""
     if "[bot]" not in toml_text:
         toml_text = (toml_text + "\n" if toml_text else "") + \
             f'[bot]\nname = "{name}"\ndisplay = "{name}"\n' \
@@ -311,6 +302,27 @@ def copy_agent_to_bot(agent: dict[str, Any], bots_dir: Path,
         toml_text = toml_text.replace(
             "[bot]", f'[bot]\nsource = "harness:{harness_id}"', 1)
     toml_path.write_text(toml_text, encoding="utf-8")
+
+
+def copy_agent_to_bot(agent: dict[str, Any], bots_dir: Path,
+                      harness_id: str) -> dict[str, Any]:
+    """Import one harness agent as an AISHA bot directory.
+
+    Copies SOUL.md, skills/ and memory/. Existing bots are left untouched
+    unless they were previously synced from the same harness.
+    Returns {ok, name, created, path, error}.
+    """
+    name, err = _bot_name(str(agent.get("name") or ""))
+    if err:
+        return {"ok": False, "name": name, "created": False, "error": err}
+    target = bots_dir / name
+    src = Path(str(agent.get("path") or ""))
+    prep = _prepare_bot_target(agent, bots_dir, harness_id, name)
+    if prep is not None:
+        return prep
+    _write_soul_and_toml(target, name,
+                         str(agent.get("soul_file") or "SOUL.md"),
+                         str(agent.get("soul") or ""), harness_id)
 
     # skills
     skills_src = src / "skills" if src.is_dir() else None
@@ -339,3 +351,57 @@ def copy_agent_to_bot(agent: dict[str, Any], bots_dir: Path,
 
     return {"ok": True, "name": name, "created": True, "path": str(target),
             "skills": copied_skills, "memory": copied_mem, "error": ""}
+
+
+def import_agent_payload(payload: dict[str, Any], bots_dir: Path,
+                         harness_id: str) -> dict[str, Any]:
+    """Import one agent from an in-memory payload (remote harness export).
+
+    payload: {name, soul_file?, soul, skills: [{name, content}],
+              memory: [{name, content}]} — e.g. HermesBackbone.remote_agent_export.
+    Same bot-dir layout and provenance marking as copy_agent_to_bot.
+    """
+    name, err = _bot_name(str(payload.get("name") or ""))
+    if err:
+        return {"ok": False, "name": name, "created": False, "error": err}
+    prep = _prepare_bot_target(payload, bots_dir, harness_id, name)
+    if prep is not None:
+        return prep
+    target = bots_dir / name
+    soul_name = str(payload.get("soul_file") or "SOUL.md")
+    _write_soul_and_toml(target, name, soul_name,
+                         str(payload.get("soul") or ""), harness_id)
+
+    # skills from payload (SKILL.md content per skill)
+    copied_skills = 0
+    for s in payload.get("skills") or []:
+        if not isinstance(s, dict):
+            continue
+        sname = re.sub(r"[^a-z0-9_-]", "-", str(s.get("name") or "")
+                       .strip().lower())[:40].strip("-_")
+        content = str(s.get("content") or "")
+        if not sname or not content:
+            continue
+        dst = target / "skills" / sname
+        dst.mkdir(parents=True, exist_ok=True)
+        (dst / "SKILL.md").write_text(content.rstrip() + "\n",
+                                      encoding="utf-8")
+        copied_skills += 1
+
+    # memory files from payload
+    copied_mem = 0
+    for m in payload.get("memory") or []:
+        if not isinstance(m, dict):
+            continue
+        mname = Path(str(m.get("name") or "")).name
+        content = str(m.get("content") or "")
+        if not mname or not content:
+            continue
+        dst = target / "memory" / mname
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(content, encoding="utf-8")
+        copied_mem += 1
+
+    return {"ok": True, "name": name, "created": True, "path": str(target),
+            "skills": copied_skills, "memory": copied_mem, "error": "",
+            "remote": bool(payload.get("remote"))}

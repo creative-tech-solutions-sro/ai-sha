@@ -47,6 +47,20 @@ _CANDIDATES: list[list[str]] = [
     ["-p", "{prompt}"],
 ]
 
+def _first_line(text: str) -> str:
+    """First descriptive line of a soul/prompt (same rule as harness_sync)."""
+    fallback = ""
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if not fallback:
+            fallback = line.lstrip("#").strip()
+        if not line.startswith("#"):
+            return line[:160]
+    return fallback[:160]
+
+
 _ONESHOT_PREFIXES = ("-z", "--oneshot")
 _EXIT_MEANING = {
     1: "completed turn produced no text",
@@ -305,6 +319,206 @@ class HermesBackbone:
                 "url": (remote or {}).get("url") or self.admin_url,
                 "logged_in": bool(remote and remote.get("cookies")),
                 "user": (remote or {}).get("user", "")}
+
+    # ------------------------------------------------------------------
+    # remote profiles (the dashboard's /api/profiles — each profile is one
+    # agent/persona of the remote harness; SOUL.md via /api/profiles/<n>/soul,
+    # skills via /api/skills?profile=<n>, memory via /api/files on memories/)
+    # ------------------------------------------------------------------
+
+    def _remote_ctx(self) -> tuple[str, dict[str, str]]:
+        remote = self._load_remote_session()
+        base = str((remote or {}).get("url") or self.admin_url or "").rstrip("/")
+        return base, (remote or {}).get("cookies") or {}
+
+    async def _remote_get_json(self, path: str, timeout: float = 12.0):
+        """GET a JSON endpoint on the remote dashboard. None on any failure."""
+        base, cookies = self._remote_ctx()
+        if not base:
+            return None
+        code, body, _ = await asyncio.to_thread(
+            self._remote_request, base, path, cookies, None, timeout)
+        if code != 200:
+            return None
+        try:
+            return json.loads(body or "{}")
+        except ValueError:
+            return None
+
+    async def remote_profiles(self, timeout: float = 12.0) -> list[dict]:
+        """GET /api/profiles — the remote harness's profiles (agents)."""
+        if self._load_remote_session() is None and self.admin_url \
+                and self.admin_username and self.admin_password:
+            await self.remote_login(timeout=timeout)
+        data = await self._remote_get_json("/api/profiles", timeout)
+        if not isinstance(data, dict):
+            return []
+        return [p for p in (data.get("profiles") or []) if isinstance(p, dict)]
+
+    async def remote_profile_soul(self, name: str,
+                                  timeout: float = 10.0) -> str:
+        from urllib.parse import quote
+        data = await self._remote_get_json(
+            f"/api/profiles/{quote(name, safe='')}/soul", timeout)
+        if isinstance(data, dict) and data.get("exists"):
+            return str(data.get("content") or "")
+        return ""
+
+    async def remote_profile_skills(self, name: str,
+                                    timeout: float = 10.0) -> list[dict]:
+        """Skill names + SKILL.md content for one remote profile."""
+        from urllib.parse import quote
+        qname = quote(name, safe="")
+        data = await self._remote_get_json(
+            f"/api/skills?profile={qname}", timeout)
+        out: list[dict] = []
+        if isinstance(data, list):
+            for s in data:
+                if isinstance(s, dict) and s.get("name"):
+                    out.append({"name": str(s["name"]), "content": ""})
+        return out
+
+    async def remote_skill_content(self, profile: str, skill: str,
+                                   timeout: float = 10.0) -> str:
+        from urllib.parse import quote
+        data = await self._remote_get_json(
+            f"/api/skills/content?name={quote(skill, safe='')}"
+            f"&profile={quote(profile, safe='')}", timeout)
+        if isinstance(data, dict):
+            return str(data.get("content") or "")
+        return ""
+
+    async def _remote_list_dir(self, dir_path: str, profile: str,
+                               timeout: float = 10.0) -> list[dict]:
+        from urllib.parse import quote
+        data = await self._remote_get_json(
+            f"/api/files?path={quote(dir_path, safe='/')}"
+            f"&profile={quote(profile, safe='')}", timeout)
+        if isinstance(data, dict):
+            return [e for e in (data.get("entries") or [])
+                    if isinstance(e, dict)]
+        return []
+
+    async def _remote_profile_path(self, name: str,
+                                   timeout: float = 10.0) -> str:
+        for p in await self.remote_profiles(timeout):
+            if str(p.get("name") or "") == name:
+                return str(p.get("path") or "")
+        return ""
+
+    async def remote_profile_memory(self, name: str,
+                                    timeout: float = 10.0) -> list[dict]:
+        """memories/*.md of one remote profile as [{name, content}].
+
+        /api/files requires ABSOLUTE paths on the remote host, so the
+        profile's home path (from GET /api/profiles) is used as the base.
+        """
+        import base64
+        from urllib.parse import quote
+        home = await self._remote_profile_path(name, timeout)
+        if not home:
+            return []
+        home = home.rstrip("/\\")
+        mem_dir = f"{home}/memories"
+        entries = await self._remote_list_dir(mem_dir, "", timeout)
+        base_dir = mem_dir
+        if not entries:
+            # some layouts keep MEMORY.md at the profile root
+            entries = await self._remote_list_dir(home, "", timeout)
+            base_dir = home
+        out: list[dict] = []
+        for e in entries:
+            fname = str(e.get("name") or "")
+            is_dir = bool(e.get("is_directory") or e.get("type") == "dir")
+            if is_dir or not fname.lower().endswith((".md", ".txt")):
+                continue
+            if fname.upper() in ("SOUL.MD", "AGENT.MD", "PROMPT.MD",
+                                 "CONFIG.YAML"):
+                continue
+            if base_dir == home and fname.upper() not in ("MEMORY.MD",
+                                                         "USER.MD"):
+                continue
+            fpath = f"{base_dir}/{fname}"
+            data = await self._remote_get_json(
+                f"/api/files/read?path={quote(fpath, safe='/')}", timeout)
+            content = ""
+            if isinstance(data, dict) and data.get("data_url"):
+                try:
+                    payload = str(data["data_url"]).split(",", 1)[-1]
+                    content = base64.b64decode(payload).decode("utf-8",
+                                                                "replace")
+                except Exception:  # noqa: BLE001
+                    content = ""
+            out.append({"name": fname, "content": content})
+        return out
+
+    async def remote_agents(self, timeout: float = 15.0) -> list[dict]:
+        """Remote profiles shaped like harness_sync.discover_agents() output."""
+        base, _ = self._remote_ctx()
+        profiles = await self.remote_profiles(timeout)
+        agents: list[dict] = []
+        for p in profiles:
+            name = str(p.get("name") or "").strip()
+            if not name:
+                continue
+            soul = await self.remote_profile_soul(name, timeout)
+            skills = [s["name"] for s in
+                      await self.remote_profile_skills(name, timeout)]
+            mem = await self.remote_profile_memory(name, timeout)
+            agents.append({
+                "name": name,
+                "harness": "hermes",
+                "remote": True,
+                "url": base,
+                "profile": name,
+                "path": str(p.get("path") or ""),
+                "soul_file": "SOUL.md",
+                "soul": soul,
+                "description": str(p.get("description") or "").strip()
+                or _first_line(soul),
+                "skills": skills,
+                "memory_files": [m["name"] for m in mem],
+                "model": p.get("model"),
+                "provider": p.get("provider"),
+                "is_default": bool(p.get("is_default")),
+            })
+        return agents
+
+    async def remote_agent_export(self, name: str,
+                                  timeout: float = 20.0) -> dict:
+        """Full import payload for one remote profile (soul+skills+memory)."""
+        base, _ = self._remote_ctx()
+        profiles = await self.remote_profiles(timeout)
+        meta = next((p for p in profiles
+                     if str(p.get("name") or "") == name), {})
+        soul = await self.remote_profile_soul(name, timeout)
+        skills = await self.remote_profile_skills(name, timeout)
+        # hermes skills are global per home — a big shared set would mean one
+        # HTTP fetch per skill per profile, so only inline smaller sets and
+        # keep names-only for the rest (import writes names, skips empty)
+        fetch = skills if len(skills) <= 30 else []
+        for s in fetch:
+            s["content"] = await self.remote_skill_content(name, s["name"],
+                                                           timeout)
+        for s in skills[len(fetch):]:
+            s["content"] = ""
+        memory = await self.remote_profile_memory(name, timeout)
+        return {
+            "name": name,
+            "harness": "hermes",
+            "remote": True,
+            "url": base,
+            "profile": name,
+            "path": str(meta.get("path") or ""),
+            "soul_file": "SOUL.md",
+            "soul": soul,
+            "description": str(meta.get("description") or "").strip()
+            or _first_line(soul),
+            "skills": skills,
+            "memory": memory,
+            "model": meta.get("model"),
+            "provider": meta.get("provider"),
+        }
 
     # ------------------------------------------------------------------
     async def health(self) -> Health:
