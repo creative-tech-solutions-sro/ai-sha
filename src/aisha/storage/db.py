@@ -176,9 +176,27 @@ class Database:
                 self._conn.execute("UPDATE sessions SET updated_at=? WHERE id=?",
                                    (_now(), session_id))
 
+    def session_exists(self, session_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone()
+        return row is not None
+
     def delete_session(self, session_id: str) -> None:
+        """Delete a session and ALL its messages (FTS rows included).
+
+        Done explicitly (not just via ON DELETE CASCADE) so orphaned rows
+        can never survive even if the FK pragma is off in an older db file.
+        """
         with self._lock, self._conn:
-            self._conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+            if self._fts:
+                self._conn.execute(
+                    "DELETE FROM message_fts WHERE session_id=?",
+                    (session_id,))
+            self._conn.execute(
+                "DELETE FROM messages WHERE session_id=?", (session_id,))
+            self._conn.execute(
+                "DELETE FROM sessions WHERE id=?", (session_id,))
 
     # -- messages -------------------------------------------------------
     def add_message(self, session_id: str, role: str, content: str,

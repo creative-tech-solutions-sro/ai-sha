@@ -95,6 +95,7 @@ class HermesBackbone:
         self.admin_provider = str(opts.get("admin_provider") or "basic")
         self._remote: dict | None = None   # cached admin session
         self._profiles_cache: tuple[float, list] | None = None
+        self._memory_cache: tuple[float, dict] | None = None
         # SKILL.md content by skill name — hermes skills are mostly global
         # per home, so one fetch per unique name serves every profile
         self._skill_cache: dict[str, str] = {}
@@ -394,6 +395,29 @@ class HermesBackbone:
                      if isinstance(p, dict)] if isinstance(data, dict) else [])
         self._profiles_cache = (now, profiles)
         return profiles
+
+    async def remote_memory(self, timeout: float = 10.0,
+                            cache_ttl: float = 0.0) -> dict | None:
+        """GET /api/memory on the remote gateway — the active vector provider
+        (ChromaDB-backed, e.g. 'odysseus_vector'), per-provider status, and
+        builtin memory file sizes. Same re-login-on-401 retry as profiles."""
+        import time
+        now = time.monotonic()
+        if cache_ttl and self._memory_cache \
+                and now - self._memory_cache[0] < cache_ttl:
+            return self._memory_cache[1]
+        if self._load_remote_session() is None and self.admin_url \
+                and self.admin_username and self.admin_password:
+            await self.remote_login(timeout=timeout)
+        data = await self._remote_get_json("/api/memory", timeout)
+        if data is None and self.admin_url and self.admin_username \
+                and self.admin_password:
+            await self.remote_login(timeout=timeout)
+            data = await self._remote_get_json("/api/memory", timeout)
+        if isinstance(data, dict):
+            self._memory_cache = (now, data)
+            return data
+        return None
 
     async def remote_profile_soul(self, name: str,
                                   timeout: float = 10.0) -> str:

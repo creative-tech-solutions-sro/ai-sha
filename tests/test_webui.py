@@ -443,6 +443,29 @@ def test_group_chat_unknown_group(base: str) -> None:
     assert '"done"' in raw
 
 
+def test_session_history_and_delete_routes(base: str, server: WebUIServer) -> None:
+    """/api/session/<id>/history must read the right id, and DELETE must
+    actually remove the session + its messages (ghost entries included)."""
+    app = server.app
+    sid = app.db.create_session(bot="helper", channel="dm")
+    app.db.add_message(sid, "user", "hello route")
+    r = httpx.get(base + f"/api/session/{sid}/history", timeout=10)
+    assert r.status_code == 200
+    assert r.json()["messages"][0]["content"] == "hello route"
+    r = httpx.delete(base + f"/api/session/{sid}", timeout=10)
+    assert r.status_code == 200
+    assert r.json()["deleted"] is True
+    assert not app.db.session_exists(sid)
+    assert app.db.message_count(sid) == 0          # messages really gone
+    ids = [s["id"] for s in httpx.get(base + "/api/sessions",
+                                      timeout=10).json()["sessions"]]
+    assert sid not in ids
+    # ghost: deleting a non-existing session is ok (deleted=false), not 404,
+    # so the UI can clean up stale entries
+    r = httpx.delete(base + f"/api/session/{sid}", timeout=10)
+    assert r.status_code == 200 and r.json()["deleted"] is False
+
+
 def test_group_history_persists_sender(base: str, server: WebUIServer) -> None:
     _mk_group(base)
     with httpx.stream("POST", base + "/api/chat", timeout=15,

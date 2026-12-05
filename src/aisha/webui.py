@@ -831,10 +831,13 @@ class WebUIServer:
         return {"ok": True, "id": session_id, "title": title}
 
     def ep_session_delete(self, session_id: str) -> dict[str, Any]:
-        """Delete a session and all its messages."""
+        """Delete a session and all its messages. Idempotent — a ghost entry
+        (row already gone) still returns ok with deleted=false so the UI can
+        clean it up instead of erroring."""
         app = self.app
+        existed = app.db.session_exists(session_id)
         app.db.delete_session(session_id)
-        return {"ok": True, "id": session_id}
+        return {"ok": True, "id": session_id, "deleted": existed}
 
     async def ep_stream_chat(self, body: dict[str, Any], emit) -> None:
         app = self.app
@@ -1341,6 +1344,27 @@ class WebUIServer:
         res = sync_all(vm, self.app.config,
                        tuple(getattr(self.app.manager, "bots", {})))
         return {"ok": True, **res}
+
+    async def ep_memory_remote(self) -> dict[str, Any]:
+        """ChromaDB/vector-memory status of REMOTE (synced) instances — e.g.
+        the hermes gateway's active vector provider. Cached 30 s per
+        backbone so opening Settings doesn't hammer the remote box."""
+        out = []
+        for b in self.app.router().backbones.values():
+            fn = getattr(b, "remote_memory", None)
+            if fn is None:
+                continue
+            summary = (b.remote_summary()
+                       if hasattr(b, "remote_summary") else {})
+            try:
+                data = await fn(timeout=8.0, cache_ttl=30.0)
+            except Exception:  # noqa: BLE001 — remote is optional
+                data = None
+            out.append({"id": b.id, "url": summary.get("url") or "",
+                        "logged_in": bool(summary.get("logged_in")),
+                        "user": summary.get("user") or "",
+                        "memory": data})
+        return {"remotes": out}
 
     async def ep_memory_search(self, body: dict[str, Any]) -> dict[str, Any]:
         from .core.vector_memory import chroma_status
@@ -2713,6 +2737,9 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json(uiserver.ep_tts_voices())
                 if url.path == "/api/changelog":
                     return self._json(uiserver.ep_changelog())
+                if url.path == "/api/memory/remote":
+                    return self._json(uiserver.call(
+                        uiserver.ep_memory_remote()))
                 if url.path in PUBLIC_ASSETS:
                     fname, ctype = PUBLIC_ASSETS[url.path]
                     asset = ASSETS / fname
@@ -2755,9 +2782,9 @@ def _make_handler(uiserver: WebUIServer):
                 if url.path.startswith("/api/session/"):
                     parts = url.path.strip("/").split("/")
                     # /api/session/<id>/history
-                    if len(parts) == 3 and parts[2] == "history":
+                    if len(parts) == 4 and parts[3] == "history":
                         return self._json(
-                            uiserver.ep_session_history(parts[1]))
+                            uiserver.ep_session_history(parts[2]))
                     self._json({"error": "not found"}, 404)
                 self._json({"error": "not found"}, 404)
             except Exception as exc:  # noqa: BLE001
@@ -2950,8 +2977,8 @@ def _make_handler(uiserver: WebUIServer):
                 return self._json(uiserver.ep_preview_stop(parts[2]))
             if len(parts) == 3 and parts[:2] == ["api", "browser"]:
                 return self._json(uiserver.ep_browser_close(parts[2]))
-            if len(parts) == 2 and parts[:1] == ["api", "session"]:
-                return self._json(uiserver.ep_session_delete(parts[1]))
+            if len(parts) == 3 and parts[:2] == ["api", "session"]:
+                return self._json(uiserver.ep_session_delete(parts[2]))
             if len(parts) == 3 and parts[:2] == ["api", "mcp"]:
                 return self._json(uiserver.ep_mcp_disconnect(
                     {"id": parts[2]}))

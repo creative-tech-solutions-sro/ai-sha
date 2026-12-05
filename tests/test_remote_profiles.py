@@ -33,12 +33,20 @@ SKILL_MD = {"web-search": "# Web search\nSearch the web.\n",
 MEMORY = {"default": {"MEMORY.md": "# Memory\nLikes tea.\n"},
           "researcher": {"MEMORY.md": "# Memory\nCites sources.\n",
                          "NOTES.txt": "raw notes\n"}}
+MEMORY_STATUS = {
+    "active": "odysseus_vector",
+    "providers": [{"name": "odysseus_vector", "configured": True,
+                   "available": True, "status": "ready"}],
+    "builtin_files": {"memory": 4455, "user": 1371},
+}
 
 
 class FakeDashboard(BaseHTTPRequestHandler):
     me_fail_once = False        # /api/auth/me → 401 once (expired cookie)
     profiles_fail_once = False  # /api/profiles → 401 once
     profiles_calls = 0
+    memory_fail_once = False    # /api/memory → 401 once (expired cookie)
+    memory_calls = 0
 
     def log_message(self, *a):
         pass
@@ -86,6 +94,12 @@ class FakeDashboard(BaseHTTPRequestHandler):
                 FakeDashboard.profiles_fail_once = False
                 return self._json(401, {"detail": "Unauthorized"})
             return self._json(200, {"profiles": PROFILES})
+        if u.path == "/api/memory":
+            FakeDashboard.memory_calls += 1
+            if FakeDashboard.memory_fail_once:
+                FakeDashboard.memory_fail_once = False
+                return self._json(401, {"detail": "Unauthorized"})
+            return self._json(200, MEMORY_STATUS)
         if u.path.startswith("/api/profiles/") and u.path.endswith("/soul"):
             name = urllib.parse.unquote(u.path.split("/")[3])
             if name in SOULS:
@@ -271,3 +285,30 @@ def test_remote_profiles_cache_ttl(cfg, dashboard):
     assert FakeDashboard.profiles_calls == 1      # second call served from cache
     asyncio.run(bb.remote_profiles(cache_ttl=0.0))
     assert FakeDashboard.profiles_calls == 2      # cache_ttl=0 → always fresh
+
+
+def test_remote_memory_status_and_cache(cfg, dashboard):
+    """GET /api/memory — the synced instance's ChromaDB/vector provider."""
+    bb = make_bb(cfg, dashboard)
+    login(bb)
+    FakeDashboard.memory_calls = 0
+    m = asyncio.run(bb.remote_memory())
+    assert m["active"] == "odysseus_vector"
+    assert m["providers"][0]["name"] == "odysseus_vector"
+    assert m["builtin_files"]["memory"] == 4455
+    assert FakeDashboard.memory_calls == 1
+    m2 = asyncio.run(bb.remote_memory(cache_ttl=60.0))
+    assert m2 == m and FakeDashboard.memory_calls == 1   # cached
+    asyncio.run(bb.remote_memory(cache_ttl=0.0))
+    assert FakeDashboard.memory_calls == 2               # fresh fetch
+
+
+def test_remote_memory_relogin_on_expired_cookie(cfg, dashboard):
+    bb = make_bb(cfg, dashboard)
+    login(bb)
+    FakeDashboard.memory_fail_once = True
+    try:
+        m = asyncio.run(bb.remote_memory())
+        assert m["active"] == "odysseus_vector"
+    finally:
+        FakeDashboard.memory_fail_once = False
