@@ -101,7 +101,7 @@ exe_cli = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=None,
+    icon='src/aisha/assets/app.ico',
 )
 
 # ── windowed GUI (server in background + native window) ───────────────────
@@ -127,5 +127,5 @@ exe_gui = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=None,
+    icon='src/aisha/assets/app.ico',
 )

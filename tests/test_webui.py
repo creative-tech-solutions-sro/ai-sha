@@ -545,19 +545,23 @@ def test_lan_devices_revoke(lan_base: str, lan_server: WebUIServer) -> None:
 def test_lan_brand_assets_public_no_token(lan_base: str) -> None:
     # <img>/<link> subresource requests don't carry ?token= — brand assets
     # must stay public or the logo/favicon break on LAN-paired devices
-    for path in ("/logo.png", "/favicon.ico", "/asha_logo.png"):
+    for path in ("/logo.png", "/asha_logo.png"):
         r = httpx.get(lan_base + path, timeout=10)
         assert r.status_code == 200, path
         assert r.headers["content-type"] == "image/png"
         assert r.content[:8] == b"\x89PNG\r\n\x1a\n"
+    r = httpx.get(lan_base + "/favicon.ico", timeout=10)
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "image/x-icon"
+    assert r.content[:4] == b"\x00\x00\x01\x00"      # ICO magic
 
 
 def test_index_uses_logo_png(base: str) -> None:
     r = httpx.get(base + "/", timeout=10)
     assert r.status_code == 200
-    assert 'href="logo.png"' in r.text          # favicon + shortcut icon
-    assert 'src="logo.png"' in r.text           # sidebar + modal logo
-    assert "asha_logo.png" not in r.text        # old name fully replaced
+    assert 'href="logo.png?v=2"' in r.text       # favicon + shortcut icon
+    assert 'src="logo.png?v=2"' in r.text        # sidebar + modal logo
+    assert "asha_logo.png" not in r.text         # old name fully replaced
 
 
 def test_lan_chat_sse_with_token(lan_base: str, lan_server: WebUIServer) -> None:

@@ -95,9 +95,9 @@ ASSETS = _webui_assets()
 # requests don't carry the token query, so these must not 401). Values are the
 # real file inside ASSETS; keys are the URL path. No traversal: fixed map only.
 PUBLIC_ASSETS = {
-    "/logo.png": "logo.png",
-    "/favicon.ico": "logo.png",       # PNG bytes; browsers sniff it fine
-    "/asha_logo.png": "logo.png",     # legacy name (cached HTML)
+    "/logo.png": ("logo.png", "image/png"),
+    "/favicon.ico": ("favicon.ico", "image/x-icon"),
+    "/asha_logo.png": ("logo.png", "image/png"),   # legacy name (cached HTML)
 }
 DEFAULT_PORT = 8756
 MAX_BODY = 1 << 20              # 1 MiB request cap
@@ -2714,13 +2714,13 @@ def _make_handler(uiserver: WebUIServer):
                 if url.path == "/api/changelog":
                     return self._json(uiserver.ep_changelog())
                 if url.path in PUBLIC_ASSETS:
-                    fname = PUBLIC_ASSETS[url.path]
+                    fname, ctype = PUBLIC_ASSETS[url.path]
                     asset = ASSETS / fname
                     if not asset.is_file():
                         return self._json({"error": "asset missing"}, 404)
                     data = asset.read_bytes()
                     self.send_response(200)
-                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(len(data)))
                     self.send_header("Cache-Control", "max-age=31536000")
                     self.end_headers()
