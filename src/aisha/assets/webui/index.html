@@ -402,6 +402,50 @@ tr.flash{animation:flash 1.1s}
 .pair-card .field{width:100%;margin-bottom:14px}
 .pair-card .row{display:flex;gap:10px;justify-content:center}
 .pair-card code{font-family:var(--mono);font-size:12px;background:rgba(255,255,255,.07);padding:1px 6px;border-radius:6px}
+
+/* ══════════════════ responsive: tablet & phone ═══════════════════════ */
+@media (max-width: 940px){
+  .shell{flex-direction:column;height:100dvh;padding:8px;gap:8px}
+  /* sidebar collapses into a horizontal icon bar on top */
+  .side{width:100%;flex:0 0 auto;flex-direction:row;align-items:center;gap:8px;
+    padding:7px 10px;border-radius:16px;overflow-x:auto}
+  .brand{padding:0 6px 0 2px;gap:8px}
+  .brand>div:last-child{display:none}                 /* hide wordmark text */
+  .nav-lbl,.side .spacer,.side .foot{display:none}
+  .nav{flex-direction:row;gap:2px}
+  .nav button{padding:8px;font-size:0;gap:0;border-radius:9px;white-space:nowrap}
+  .nav button svg{width:18px;height:18px}
+  .nav button.active::before{display:none}
+  .main{min-height:0;border-radius:16px}
+  /* headers wrap instead of overflowing */
+  .head{flex-wrap:wrap;padding:10px 12px;gap:8px}
+  .head .sub{display:none}
+  .head select.sel{max-width:34vw !important;font-size:12px;padding:6px 26px 6px 10px}
+  .banner{margin:10px 12px 0}
+  .stream{padding:14px 12px 6px}
+  .body{padding:14px 12px}
+  .grid{grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
+  /* composer: the fix for the input box leaving the window */
+  .composer{padding:8px 10px calc(10px + env(safe-area-inset-bottom,0px))}
+  .composer-inner{padding:8px 10px;gap:8px;border-radius:16px;max-width:100%}
+  .composer textarea{font-size:16px;min-width:0}     /* ≥16px: no iOS focus-zoom */
+  .send{width:40px;height:40px;flex:0 0 40px}
+  .composer .hint{flex-wrap:wrap;gap:8px;padding:0 4px;max-width:100%}
+  .mrow{max-width:100%}
+  .bubble{max-width:96%}
+  .tool-col{max-width:100%}
+  .modal,.form-modal{width:min(580px,calc(100vw - 20px));padding:16px;max-height:86dvh;overflow-y:auto}
+  .form-grid{grid-template-columns:1fr;max-height:62vh}
+  .form-grid>label{text-align:left}
+  .toasts{left:12px;right:12px;top:12px}
+  .toast{min-width:0;max-width:none;width:100%}
+}
+@media (max-width: 520px){
+  .grid{grid-template-columns:1fr}
+  .head h2{font-size:15px}
+  .msg .av{width:26px;height:26px;flex:0 0 26px}
+  .card p{min-height:0}
+}
 </style>
 </head>
 <body>

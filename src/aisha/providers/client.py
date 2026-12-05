@@ -134,7 +134,9 @@ class LLMClient:
                 payload["temperature"] = temperature
             return payload
 
-        payload = {"model": resolved.model.id, "messages": messages, "stream": stream}
+        payload = {"model": resolved.model.id,
+                   "messages": _sanitize_openai_messages(messages),
+                   "stream": stream}
         if tools:
             payload["tools"] = [
                 {"type": "function",
@@ -410,6 +412,19 @@ def _map_anthropic_stop(sr: str) -> str:
             "max_tokens": "length", "stop_sequence": "stop"}.get(sr, sr)
 
 
+# roles accepted by OpenAI-compatible APIs — anything else (e.g. our
+# internal `thinking` traces stored in chat history) must never be sent:
+# providers like Nvidia NIM reject unknown role variants with HTTP 400
+_OPENAI_ROLES = frozenset(
+    {"system", "developer", "user", "assistant", "tool", "function"})
+
+
+def _sanitize_openai_messages(
+        messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop messages whose role the provider API would reject (thinking…)."""
+    return [m for m in messages if m.get("role") in _OPENAI_ROLES]
+
+
 def _to_anthropic_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict]]:
     """Convert OpenAI-style messages (incl. role=system/tool) to Anthropic."""
     system_parts: list[str] = []
@@ -418,6 +433,8 @@ def _to_anthropic_messages(messages: list[dict[str, Any]]) -> tuple[str, list[di
     for m in messages:
         role = m.get("role")
         content = m.get("content")
+        if role not in ("system", "developer", "user", "assistant", "tool"):
+            continue          # internal roles (thinking…) — never forwarded
         if role in ("system", "developer"):
             if isinstance(content, str):
                 system_parts.append(content)

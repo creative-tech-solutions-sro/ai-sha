@@ -194,3 +194,47 @@ def test_shipped_catalog_is_valid_json():
     nim = data["providers"]["nvidia_nim"]
     assert nim["free_tier"] is True
     assert any(m.get("free") for m in nim["models"])
+
+
+# -- payload sanitization: internal `thinking` roles must never hit the wire --
+# (Nvidia NIM answers HTTP 400 "unknown variant `thinking`" otherwise)
+
+def _ns(**kw):
+    from types import SimpleNamespace
+    return SimpleNamespace(**kw)
+
+
+def test_sanitize_openai_messages_drops_thinking():
+    from aisha.providers.client import _sanitize_openai_messages
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hi"},
+        {"role": "thinking", "content": "let me think…"},
+        {"role": "assistant", "content": "hello"},
+        {"role": "tool", "tool_call_id": "t1", "content": "42"},
+    ]
+    out = _sanitize_openai_messages(msgs)
+    assert [m["role"] for m in out] == ["system", "user", "assistant", "tool"]
+    # tool fields survive
+    assert out[-1]["tool_call_id"] == "t1"
+
+
+def test_payload_openai_strips_thinking_role():
+    from aisha.providers.client import LLMClient
+    client = LLMClient.__new__(LLMClient)          # skip httpx client setup
+    resolved = _ns(provider=_ns(api="openai"), model=_ns(id="m1"))
+    msgs = [{"role": "system", "content": "s"},
+            {"role": "thinking", "content": "reasoning trace"},
+            {"role": "user", "content": "q"}]
+    payload = client._payload(resolved, msgs, None, False, None, None)
+    assert [m["role"] for m in payload["messages"]] == ["system", "user"]
+
+
+def test_anthropic_messages_skip_thinking_not_user():
+    from aisha.providers.client import _to_anthropic_messages
+    msgs = [{"role": "system", "content": "sys"},
+            {"role": "thinking", "content": "trace"},
+            {"role": "user", "content": "hi"}]
+    system, out = _to_anthropic_messages(msgs)
+    assert system == "sys"
+    assert out == [{"role": "user", "content": "hi"}]   # thinking dropped, not re-roled
