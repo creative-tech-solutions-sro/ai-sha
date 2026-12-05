@@ -789,14 +789,14 @@ async def _backbone_login_async(app: App, args) -> int:
         console.print(f"[red]login failed:[/] {res.get('error', res)}")
         return 1
 
-    # persist admin_* options into [backbones.<name>.options] in aisha.toml
+    # persist admin_url/admin_username into [backbones.<name>.options] in
+    # aisha.toml — the PASSWORD goes only to the 0600 session file in
+    # data_dir (never into the tracked config file).
     table = f"backbones.{name}.options"
     toml_path = app.config.root / "aisha.toml"
     try:
         set_toml_key(toml_path, table, "admin_url", res["url"])
         set_toml_key(toml_path, table, "admin_username", username)
-        if password:
-            set_toml_key(toml_path, table, "admin_password", password)
         # keep the in-memory config in sync + force router rebuild
         bcfg = app.config.backbones.setdefault(
             name, type("B", (), {"id": name, "enabled": True,
@@ -814,9 +814,9 @@ async def _backbone_login_async(app: App, args) -> int:
     console.print(Panel(
         f"[green]✓[/] logged in to [cyan]{res['url']}[/] as "
         f"[bold]{res.get('user', username)}[/]\n"
-        f"[dim]credentials saved to aisha.toml [{table}] "
-        f"(session cached in data_dir; override password with "
-        f"HERMES_ADMIN_PASSWORD env)[/]",
+        f"[dim]url + username saved to aisha.toml [{table}]; password kept "
+        f"in the 0600 session file under data_dir only "
+        f"(override with HERMES_ADMIN_PASSWORD env)[/]",
         title=f"{name} remote admin", border_style="green"))
     return 0
 
@@ -1026,12 +1026,42 @@ def cmd_doctor(app: App, args) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _lan_urls(port: int) -> list[str]:
+    """All reachable non-loopback URLs for this machine (Tailscale + LAN)."""
+    import socket
+
+    from .auth import lan_ip, tailscale_ip
+
+    ips: list[str] = []
+    tip = tailscale_ip()          # Tailscale first — reachable cross-network
+    if tip:
+        ips.append(tip)
+    lip = lan_ip()
+    if lip and lip not in ips:
+        ips.append(lip)
+    try:
+        for ai in socket.getaddrinfo(socket.gethostname(), None,
+                                     socket.AF_INET):
+            ip = ai[4][0]
+            if ip not in ips and not ip.startswith("127."):
+                ips.append(ip)
+    except OSError:
+        pass
+    return [f"http://{ip}:{port}" for ip in ips]
+
+
 def cmd_serve(app: App, args) -> int:
     """Run the AISHA desktop client: local API + animated web UI."""
     from .webui import WebUIServer, open_window
 
-    lan = bool(getattr(args, "lan", False))
-    host = "0.0.0.0" if lan else args.host
+    # CLI flags beat [webui] in aisha.toml, which beats the defaults.
+    lan = bool(getattr(args, "lan", False)) or bool(app.config.webui_lan)
+    if lan:
+        host = "0.0.0.0"
+    else:
+        host = (getattr(args, "host", None) or app.config.webui_host
+                or "127.0.0.1")
+    port = int(getattr(args, "port", None) or app.config.webui_port or 8756)
     require_auth = lan or host not in ("127.0.0.1", "localhost")
 
     # Discover local models (Ollama etc.) so the model picker shows what is
@@ -1050,19 +1080,22 @@ def cmd_serve(app: App, args) -> int:
     except Exception as exc:  # noqa: BLE001
         console.print(f"[yellow]![/] local model discovery failed: {exc}")
 
-    server = WebUIServer(app, host=host, port=args.port,
+    server = WebUIServer(app, host=host, port=port,
                          require_auth=require_auth)
     url = server.start()
     desktop = bool(getattr(args, "desktop", False))
     mode = "desktop window" if desktop else "browser"
-    console.print(Panel.fit(
-        f"[bold]AISHA desktop client[/] v{__version__}\n"
-        f"[bright_cyan]{url}[/]\n"
-        f"mode: {mode}\n"
-        f"root: {app.config.root}\n"
-        f"default model: [cyan]{app.config.default_provider}:"
-        f"{app.config.default_model}[/]",
-        title="serve", border_style="blue"))
+    lan_urls = _lan_urls(port) if host in ("0.0.0.0", "::") else []
+    panel = (f"[bold]AISHA desktop client[/] v{__version__}\n"
+             f"[bright_cyan]{url}[/]\n"
+             f"mode: {mode}\n"
+             f"root: {app.config.root}\n"
+             f"default model: [cyan]{app.config.default_provider}:"
+             f"{app.config.default_model}[/]")
+    if lan_urls:
+        panel += "\n\n[bold]reachable on this machine:[/]\n" + "\n".join(
+            f"  [green]{u}[/]" for u in lan_urls)
+    console.print(Panel.fit(panel, title="serve", border_style="blue"))
     if require_auth:
         code = server.tokens.mint_pair()
         console.print(Panel.fit(
@@ -1366,18 +1399,21 @@ def build_parser() -> argparse.ArgumentParser:
     doc.set_defaults(func=cmd_doctor)
 
     sv = sub.add_parser("serve", help="run the desktop client (web UI + API)")
-    sv.add_argument("--port", type=int, default=8756)
-    sv.add_argument("--host", default="127.0.0.1",
-                    help="loopback only by default (no auth on the API)")
+    sv.add_argument("--port", type=int, default=None,
+                    help="default: [webui] port, else 8756")
+    sv.add_argument("--host", default=None,
+                    help="default: [webui] host, else 127.0.0.1 "
+                         "(loopback only — no auth on the API)")
     sv.add_argument("--lan", action="store_true",
-                    help="listen on all interfaces (device pairing required)")
+                    help="listen on all interfaces (device pairing required); "
+                         "same as [webui] lan = true")
     sv.add_argument("--no-open", action="store_true",
                     help="don't auto-open the browser")
     sv.set_defaults(func=cmd_serve, desktop=False)
 
     dk = sub.add_parser("desktop", help="open the client in a desktop app window")
-    dk.add_argument("--port", type=int, default=8756)
-    dk.add_argument("--host", default="127.0.0.1")
+    dk.add_argument("--port", type=int, default=None)
+    dk.add_argument("--host", default=None)
     dk.add_argument("--lan", action="store_true",
                     help="listen on all interfaces (device pairing required)")
     dk.add_argument("--no-open", action="store_true")

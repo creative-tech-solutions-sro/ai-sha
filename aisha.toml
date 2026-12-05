@@ -66,6 +66,16 @@ enabled = true                          # enable for local models (no key)
 # OLLAMA_BASE_URL = "http://localhost:11434/v1"
 [harness]
 hermes = "C:\\Users\\almos\\AppData\\Local\\hermes"
+
+# ── Web UI server ([webui]) ──────────────────────────────────────────────
+# CLI flags beat these: aisha serve --lan  /  --host 0.0.0.0 --port 8756
+# [webui]
+# lan = true        # bind 0.0.0.0 → reachable on LAN/Tailscale IPs
+# host = "0.0.0.0"  # or one interface IP
+# port = 8756
+# Non-loopback binds require one-time device pairing per device:
+# open the printed http://<ip>:8756/auth/connect/<code> link (or `aisha pair`).
+
 [logs]
 level = "info"
 [vector]

@@ -28,6 +28,25 @@ def test_load_config_uses_defaults(tmp_path: Path, monkeypatch):
     assert cfg.router["code"] == "opencode"
 
 
+def test_load_config_webui_section(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("AISHA_HOME", raising=False)
+    monkeypatch.setenv("AISHA_HOME", str(tmp_path / "home"))
+    root = tmp_path / "proj"
+    root.mkdir()
+    # defaults
+    cfg = load_config(root)
+    assert cfg.webui_host == "127.0.0.1"
+    assert cfg.webui_port == 8756
+    assert cfg.webui_lan is False
+    # [webui] table
+    (root / "aisha.toml").write_text(
+        '[webui]\nlan = true\nhost = "0.0.0.0"\nport = 9000\n')
+    cfg = load_config(root)
+    assert cfg.webui_lan is True
+    assert cfg.webui_host == "0.0.0.0"
+    assert cfg.webui_port == 9000
+
+
 def test_load_config_reads_project_toml(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("AISHA_HOME", raising=False)
     monkeypatch.setenv("AISHA_HOME", str(tmp_path / "home"))

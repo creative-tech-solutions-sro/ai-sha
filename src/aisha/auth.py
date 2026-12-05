@@ -154,3 +154,23 @@ def lan_ip() -> str | None:
             return ip if ip and not ip.startswith("127.") else None
         except OSError:
             return None
+
+
+def tailscale_ip() -> str | None:
+    """The machine's Tailscale IPv4 (100.x), if the CLI is available."""
+    import shutil
+    import subprocess
+    try:
+        if shutil.which("tailscale"):
+            out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True,
+                                 text=True, timeout=5).stdout.strip()
+            if out:
+                return out.split()[0]
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def preferred_lan_ip() -> str | None:
+    """Tailscale IP first (reachable cross-network), then plain LAN IP."""
+    return tailscale_ip() or lan_ip()

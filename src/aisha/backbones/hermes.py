@@ -94,6 +94,27 @@ class HermesBackbone:
                                or str(opts.get("admin_password") or ""))
         self.admin_provider = str(opts.get("admin_provider") or "basic")
         self._remote: dict | None = None   # cached admin session
+        self._profiles_cache: tuple[float, list] | None = None
+        # SKILL.md content by skill name — hermes skills are mostly global
+        # per home, so one fetch per unique name serves every profile
+        self._skill_cache: dict[str, str] = {}
+        # Fall back to the cached session file (0600, under data_dir — never
+        # in the tracked aisha.toml) so re-login keeps working after cookies
+        # expire even when the toml only has admin_url/admin_username.
+        if not (self.admin_url and self.admin_username and self.admin_password):
+            try:
+                spath = self._session_path()
+                sess = (json.loads(spath.read_text(encoding="utf-8"))
+                        if spath.is_file() else {})
+            except (ValueError, OSError):
+                sess = {}
+            if isinstance(sess, dict):
+                if not self.admin_url:
+                    self.admin_url = str(sess.get("url") or "").rstrip("/")
+                if not self.admin_username:
+                    self.admin_username = str(sess.get("user") or "")
+                if not self.admin_password:
+                    self.admin_password = str(sess.get("password") or "")
 
     @staticmethod
     def _resolve_admin_url(opts: dict) -> str:
@@ -227,8 +248,10 @@ class HermesBackbone:
         elif me_code != 401:
             return {"ok": False, "url": base,
                     "error": f"/api/auth/me HTTP {me_code}: {me_body[:120]}"}
+        # password is stored in the 0600 session file (data_dir, outside the
+        # repo) so expired cookies can be refreshed without aisha.toml
         self._remote = {"url": base, "user": user, "provider": provider,
-                        "cookies": cookies}
+                        "cookies": cookies, "password": password}
         self._save_remote_session()
         return {"ok": True, "url": base, "user": user, "provider": provider,
                 "logged_in": True}
@@ -345,15 +368,32 @@ class HermesBackbone:
         except ValueError:
             return None
 
-    async def remote_profiles(self, timeout: float = 12.0) -> list[dict]:
-        """GET /api/profiles — the remote harness's profiles (agents)."""
+    async def remote_profiles(self, timeout: float = 12.0,
+                              cache_ttl: float = 0.0) -> list[dict]:
+        """GET /api/profiles — the remote harness's profiles (agents).
+
+        cache_ttl > 0 reuses a recent result (used by /api/state so polling
+        the UI doesn't hammer the remote dashboard). Expired/missing cookies
+        trigger one re-login with the saved credentials, then a retry.
+        """
+        import time
+        now = time.monotonic()
+        if cache_ttl and self._profiles_cache \
+                and now - self._profiles_cache[0] < cache_ttl:
+            return self._profiles_cache[1]
         if self._load_remote_session() is None and self.admin_url \
                 and self.admin_username and self.admin_password:
             await self.remote_login(timeout=timeout)
         data = await self._remote_get_json("/api/profiles", timeout)
-        if not isinstance(data, dict):
-            return []
-        return [p for p in (data.get("profiles") or []) if isinstance(p, dict)]
+        if data is None and self.admin_url and self.admin_username \
+                and self.admin_password:
+            # session cookie expired — re-login once and retry
+            await self.remote_login(timeout=timeout)
+            data = await self._remote_get_json("/api/profiles", timeout)
+        profiles = ([p for p in (data.get("profiles") or [])
+                     if isinstance(p, dict)] if isinstance(data, dict) else [])
+        self._profiles_cache = (now, profiles)
+        return profiles
 
     async def remote_profile_soul(self, name: str,
                                   timeout: float = 10.0) -> str:
@@ -381,12 +421,15 @@ class HermesBackbone:
     async def remote_skill_content(self, profile: str, skill: str,
                                    timeout: float = 10.0) -> str:
         from urllib.parse import quote
+        key = skill.strip().lower()
+        if key in self._skill_cache:
+            return self._skill_cache[key]
         data = await self._remote_get_json(
             f"/api/skills/content?name={quote(skill, safe='')}"
             f"&profile={quote(profile, safe='')}", timeout)
-        if isinstance(data, dict):
-            return str(data.get("content") or "")
-        return ""
+        content = str(data.get("content") or "") if isinstance(data, dict) else ""
+        self._skill_cache[key] = content
+        return content
 
     async def _remote_list_dir(self, dir_path: str, profile: str,
                                timeout: float = 10.0) -> list[dict]:
@@ -493,15 +536,11 @@ class HermesBackbone:
                      if str(p.get("name") or "") == name), {})
         soul = await self.remote_profile_soul(name, timeout)
         skills = await self.remote_profile_skills(name, timeout)
-        # hermes skills are global per home — a big shared set would mean one
-        # HTTP fetch per skill per profile, so only inline smaller sets and
-        # keep names-only for the rest (import writes names, skips empty)
-        fetch = skills if len(skills) <= 30 else []
-        for s in fetch:
+        # content is cached per skill NAME (shared across profiles), so a
+        # full sync-all costs one fetch per unique skill, not per profile
+        for s in skills:
             s["content"] = await self.remote_skill_content(name, s["name"],
                                                            timeout)
-        for s in skills[len(fetch):]:
-            s["content"] = ""
         memory = await self.remote_profile_memory(name, timeout)
         return {
             "name": name,

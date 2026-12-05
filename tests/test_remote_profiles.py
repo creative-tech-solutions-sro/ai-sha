@@ -36,6 +36,10 @@ MEMORY = {"default": {"MEMORY.md": "# Memory\nLikes tea.\n"},
 
 
 class FakeDashboard(BaseHTTPRequestHandler):
+    me_fail_once = False        # /api/auth/me → 401 once (expired cookie)
+    profiles_fail_once = False  # /api/profiles → 401 once
+    profiles_calls = 0
+
     def log_message(self, *a):
         pass
 
@@ -71,9 +75,16 @@ class FakeDashboard(BaseHTTPRequestHandler):
         if not self._authed():
             return self._json(401, {"detail": "Unauthorized"})
         if u.path == "/api/auth/me":
+            if FakeDashboard.me_fail_once:
+                FakeDashboard.me_fail_once = False
+                return self._json(401, {"detail": "Unauthorized"})
             return self._json(200, {"user": {"username": "admin"},
                                     "provider": "basic"})
         if u.path == "/api/profiles":
+            FakeDashboard.profiles_calls += 1
+            if FakeDashboard.profiles_fail_once:
+                FakeDashboard.profiles_fail_once = False
+                return self._json(401, {"detail": "Unauthorized"})
             return self._json(200, {"profiles": PROFILES})
         if u.path.startswith("/api/profiles/") and u.path.endswith("/soul"):
             name = urllib.parse.unquote(u.path.split("/")[3])
@@ -207,3 +218,56 @@ def test_import_agent_payload_rejects_bad_name(cfg, tmp_path):
     bots_dir.mkdir()
     res = import_agent_payload({"name": "!!!", "soul": "x"}, bots_dir, "hermes")
     assert res["ok"] is False and "invalid agent name" in res["error"]
+
+
+def test_session_file_stores_password_not_toml(cfg, dashboard):
+    """Login persists the password only in the 0600 session file (data_dir),
+    never in the tracked aisha.toml — url/username are the toml-safe keys."""
+    bb = make_bb(cfg, dashboard)
+    login(bb)
+    data = json.loads(bb._session_path().read_text(encoding="utf-8"))
+    assert data["password"] == "pw"
+    assert data["cookies"]["hermes_session_at"] == "AT-TOKEN"
+    assert data["url"] == dashboard
+
+
+def test_session_file_restores_credentials_for_relogin(cfg, dashboard):
+    """A fresh backbone built from a toml WITHOUT admin_password (reverted
+    config) still re-logs in after cookie expiry, using the session file."""
+    bb = make_bb(cfg, dashboard)
+    login(bb)
+    cfg.backbones["hermes"] = BackboneConfig(
+        id="hermes", enabled=True, options={"admin_url": dashboard})
+    bb2 = HermesBackbone(cfg)
+    assert bb2.admin_url == dashboard
+    assert bb2.admin_username == "admin"
+    assert bb2.admin_password == "pw"      # restored from session file
+    FakeDashboard.me_fail_once = True      # cookie now expired
+    try:
+        st = asyncio.run(bb2.remote_status())
+        assert st["logged_in"] is True
+        assert st["user"] == "admin"
+    finally:
+        FakeDashboard.me_fail_once = False
+
+
+def test_remote_profiles_relogin_on_expired_cookie(cfg, dashboard):
+    bb = make_bb(cfg, dashboard)
+    login(bb)
+    FakeDashboard.profiles_fail_once = True
+    try:
+        profs = asyncio.run(bb.remote_profiles())
+        assert {p["name"] for p in profs} == {"default", "researcher"}
+    finally:
+        FakeDashboard.profiles_fail_once = False
+
+
+def test_remote_profiles_cache_ttl(cfg, dashboard):
+    bb = make_bb(cfg, dashboard)
+    login(bb)
+    FakeDashboard.profiles_calls = 0
+    asyncio.run(bb.remote_profiles(cache_ttl=60.0))
+    asyncio.run(bb.remote_profiles(cache_ttl=60.0))
+    assert FakeDashboard.profiles_calls == 1      # second call served from cache
+    asyncio.run(bb.remote_profiles(cache_ttl=0.0))
+    assert FakeDashboard.profiles_calls == 2      # cache_ttl=0 → always fresh

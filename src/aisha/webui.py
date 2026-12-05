@@ -301,8 +301,8 @@ class WebUIServer:
     def pair_url(self, code: str) -> str:
         ip = self.host if self.host not in ("0.0.0.0", "::") else None
         if not ip:
-            from .auth import lan_ip
-            ip = lan_ip() or "127.0.0.1"
+            from .auth import lan_ip, preferred_lan_ip
+            ip = preferred_lan_ip() or lan_ip() or "127.0.0.1"
         return f"http://{ip}:{self.port}/auth/connect/{code}"
 
     # -- lifecycle ------------------------------------------------------
@@ -452,15 +452,23 @@ class WebUIServer:
                     agents = len(discover_agents(Path(root)))
                 except Exception:  # noqa: BLE001
                     agents = 0
-            backbones.append({"id": b.id, "label": b.label,
-                              "routes": routes.get(b.id, []),
-                              "connected": bool(root),
-                              "harness_path": root,
-                              "agents": agents,
-                              "remote_supported": hasattr(b, "remote_login"),
-                              "remote": (b.remote_summary()
-                                         if hasattr(b, "remote_summary")
-                                         else None)})
+            row = {"id": b.id, "label": b.label,
+                   "routes": routes.get(b.id, []),
+                   "connected": bool(root),
+                   "harness_path": root,
+                   "agents": agents,
+                   "remote_supported": hasattr(b, "remote_login"),
+                   "remote": (b.remote_summary()
+                              if hasattr(b, "remote_summary") else None)}
+            if hasattr(b, "remote_profiles"):
+                # remote harness profiles (admin dashboard) — cached 30 s so
+                # polling /api/state doesn't hammer the remote box
+                try:
+                    row["remote_agents"] = len(await b.remote_profiles(
+                        timeout=6.0, cache_ttl=30.0))
+                except Exception:  # noqa: BLE001 — remote is optional
+                    row["remote_agents"] = 0
+            backbones.append(row)
         # Local providers never need a key — don't count them as credentials.
         keys = sum(1 for p in app.providers.enabled()
                    if p.key_present and not p.local)
@@ -501,8 +509,41 @@ class WebUIServer:
                        for s in app.skills.scan() if not s.draft],
             "drafts": [{"id": s.id, "desc": s.summary()}
                        for s in app.skills.drafts()],
+            # per-bot skills synced from harnesses (bots/<name>/skills/*/)
+            "bot_skills": self._scan_bot_skills(cfg),
             "backbones": backbones,
         }
+
+    @staticmethod
+    def _scan_bot_skills(cfg) -> dict[str, list[dict[str, str]]]:
+        """Map bot name → its on-disk skills (bots/<name>/skills/<id>/SKILL.md)."""
+        from .skills.loader import parse_frontmatter
+
+        out: dict[str, list[dict[str, str]]] = {}
+        bots_dir = cfg.resolve(cfg.bots_dir)
+        try:
+            if not bots_dir.is_dir():
+                return out
+            for bdir in sorted(bots_dir.iterdir()):
+                sdir = bdir / "skills"
+                if not bdir.is_dir() or not sdir.is_dir():
+                    continue
+                items: list[dict[str, str]] = []
+                for smd in sorted(sdir.glob("*/SKILL.md")):
+                    try:
+                        meta, _ = parse_frontmatter(
+                            smd.read_text(encoding="utf-8", errors="replace"))
+                    except OSError:
+                        continue
+                    items.append({
+                        "id": str(meta.get("name") or smd.parent.name),
+                        "desc": str(meta.get("description") or "").strip()[:200],
+                    })
+                if items:
+                    out[bdir.name] = items
+        except OSError:
+            pass
+        return out
 
     # -- local model discovery -------------------------------------------
     async def ep_discover_local(self) -> dict[str, Any]:
@@ -1217,14 +1258,14 @@ class WebUIServer:
         if not res.get("ok"):
             raise ValueError(str(res.get("error") or res))
 
-        # persist admin_* options into [backbones.<name>.options]
+        # persist admin_url/admin_username into [backbones.<name>.options] —
+        # the PASSWORD stays in the 0600 session file only, never in the
+        # tracked aisha.toml.
         table = f"backbones.{name}.options"
         toml_path = self.app.config.root / "aisha.toml"
         set_toml_key(toml_path, table, "admin_url", res["url"])
         if username:
             set_toml_key(toml_path, table, "admin_username", username)
-        if password:
-            set_toml_key(toml_path, table, "admin_password", password)
         bcfg = self.app.config.backbones.get(name)
         if bcfg is not None:
             bcfg.options = dict(bcfg.options or {})
@@ -1430,6 +1471,38 @@ class WebUIServer:
             except Exception as exc:  # noqa: BLE001 — remote optional
                 remote_info["error"] = f"{type(exc).__name__}: {exc}"[:160]
         return out, remote_info
+
+    async def ep_skill_content(self, qs: dict[str, list[str]]) -> dict[str, Any]:
+        """GET /api/skills/content?id=&bot= — full SKILL.md body of one skill."""
+        import re
+
+        from .skills.loader import parse_frontmatter
+
+        sid = re.sub(r"[^a-z0-9_-]", "-",
+                     str((qs.get("id") or [""])[0]).strip().lower())
+        bot = str((qs.get("bot") or [""])[0]).strip().lstrip("@")
+        bot = re.sub(r"[^a-z0-9_-]", "-", bot.lower())
+        if not sid:
+            raise ValueError("missing skill id")
+        cfg = self.app.config
+        candidates = []
+        if bot:
+            candidates.append(cfg.resolve(cfg.bots_dir) / bot / "skills"
+                              / sid / "SKILL.md")
+        candidates += [
+            cfg.home / "skills" / sid / "SKILL.md",
+            cfg.resolve(cfg.skills_dir) / sid / "SKILL.md",
+            cfg.root / ".aisha" / "skills" / sid / "SKILL.md",
+            cfg.home / "skill-drafts" / sid / "SKILL.md",
+        ]
+        for p in candidates:
+            if p.is_file():
+                text = p.read_text(encoding="utf-8", errors="replace")
+                meta, body = parse_frontmatter(text)
+                return {"id": sid, "bot": bot, "path": str(p),
+                        "description": str(meta.get("description") or ""),
+                        "body": body.strip()}
+        raise ValueError(f"skill '{sid}' not found")
 
     async def ep_harness_agents(self) -> dict[str, Any]:
         """List agents discovered in every connected harness (sync preview)."""
@@ -2596,6 +2669,9 @@ def _make_handler(uiserver: WebUIServer):
                     return self._json({"ok": True, "version": __version__})
                 if url.path == "/api/state":
                     return self._json(uiserver.call(uiserver.ep_state()))
+                if url.path == "/api/skills/content":
+                    return self._json(uiserver.call(
+                        uiserver.ep_skill_content(parse_qs(url.query))))
                 if url.path == "/api/dashboard":
                     return self._json(uiserver.call(uiserver.ep_dashboard()))
                 if url.path == "/api/kanban":

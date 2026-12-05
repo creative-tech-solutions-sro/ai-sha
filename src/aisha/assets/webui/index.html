@@ -422,6 +422,7 @@ tr.flash{animation:flash 1.1s}
     <nav class="nav" id="nav">
       <button data-view="chat" class="active"><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-8 8H4l2.4-2.9A8 8 0 1 1 21 12z"/></svg>Chat</button>
       <button data-view="agents"><svg viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 8V4M9 13h.01M15 13h.01M2 13h2M20 13h2"/></svg>Agents</button>
+      <button data-view="skills"><svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>Skills</button>
       <button data-view="groups"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9" r="2.5"/><path d="M3 19c0-3 2.7-5 6-5s6 2 6 5M15.3 14.6c2.6.3 4.7 2 4.7 4.4"/></svg>Groups</button>
       <button data-view="cron"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg>Schedule</button>
       <button data-view="tasks"><svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></svg>Tasks</button>
@@ -493,6 +494,13 @@ tr.flash{animation:flash 1.1s}
       <div class="head"><div><h2>Agents</h2><div class="sub">personas living inside the harness</div></div>
         <div class="grow"></div><button class="btn ghost small" id="syncAgents" title="import agents from a connected harness">⟳ Sync harness</button><button class="btn small" id="addBot">＋ New Bot</button></div>
       <div class="body"><div class="grid" id="botGrid"></div></div>
+    </section>
+
+    <!-- SKILLS -->
+    <section class="view" id="v-skills">
+      <div class="head"><div><h2>Skills</h2><div class="sub">SKILL.md packages — global, per-agent (synced from harnesses), drafts awaiting approval</div></div>
+        <div class="grow"></div><button class="btn ghost small" onclick="loadState()">refresh</button></div>
+      <div class="body"><div id="skillList"></div></div>
     </section>
 
     <!-- GROUPS -->
@@ -804,7 +812,7 @@ function toast(title, body="", kind=""){
 }
 
 /* ═══════════════════════════ routing ═══════════════════════════ */
-const VIEW_TITLES = { chat:"Chat", agents:"Agents", groups:"Groups", cron:"Schedule", tasks:"Tasks", sessions:"Sessions", dashboard:"Dashboard", kanban:"Kanban", providers:"Providers", backbones:"Backbones", settings:"Settings" };
+const VIEW_TITLES = { chat:"Chat", agents:"Agents", skills:"Skills", groups:"Groups", cron:"Schedule", tasks:"Tasks", sessions:"Sessions", dashboard:"Dashboard", kanban:"Kanban", providers:"Providers", backbones:"Backbones", settings:"Settings" };
 function go(view){
   if(!VIEW_TITLES[view]) view = "chat";
   document.querySelectorAll(".view").forEach(v=>v.classList.remove("active"));
@@ -813,6 +821,7 @@ function go(view){
     b.classList.toggle("active", b.dataset.view===view));
   if(location.hash !== "#"+view) history.replaceState(null,"","#"+view);
   if(view==="tasks") renderTasks();
+  if(view==="skills") renderSkills();
   if(view==="cron") renderCron();
   if(view==="groups") renderGroups();
   if(view==="sessions") renderSessions();
@@ -1961,7 +1970,7 @@ async function loadState(){
   $("fdot").className = "dot ok";
   $("fver").textContent = "v" + S.version;
   $("fkeys").innerHTML = keyStatusHtml();
-  renderBanner(); fillSelects(); renderBots(); renderGroups(); renderCron(); renderTasks(); renderProviders(); renderBackbones();
+  renderBanner(); fillSelects(); renderBots(); renderSkills(); renderGroups(); renderCron(); renderTasks(); renderProviders(); renderBackbones();
 }
 
 /* Local providers (Ollama etc.) never need an API key — don't count them
@@ -2787,8 +2796,7 @@ function renderBots(){
         <span class="chip acc">${esc(b.model||"default")}</span>
         ${(b.provider?`<span class="chip">${esc(b.provider)}</span>`:"")}
         ${(b.source?`<span class="chip ok" title="synced from external harness">${esc(String(b.source).replace("harness:",""))} ⇄</span>`:"")}
-        ${(b.skills||[]).slice(0,5).map(s=>`<span class="chip">⚙ ${esc(s)}</span>`).join("")}
-        ${(b.skills||[]).length>5?`<span class="chip">+${b.skills.length-5}</span>`:""}
+        ${(b.skills||[]).length?`<button class="chip" style="cursor:pointer" data-goto-skills="${esc(b.name)}" title="skills are listed on the Skills page">⚙ ${b.skills.length} skill${b.skills.length>1?"s":""}</button>`:""}
       </div>
       <div class="foot">
         <button class="btn small" data-talk="${esc(b.name)}">Chat</button>
@@ -2804,6 +2812,39 @@ function renderBots(){
     $("input").focus();
   });
   g.querySelectorAll("[data-cog]").forEach(btn=>btn.onclick=()=>openBotModal(btn.dataset.cog));
+  g.querySelectorAll("[data-goto-skills]").forEach(btn=>btn.onclick=()=>go("skills"));
+}
+
+/* ═══════════════════════════ skills page ═══════════════════════════ */
+function renderSkills(){
+  const g = $("skillList");
+  if(!g) return;
+  const global = S.skills||[], drafts = S.drafts||[], botSkills = S.bot_skills||{};
+  const row = (s, scope, bot)=>`
+    <div class="card" style="display:flex;gap:10px;align-items:flex-start">
+      <div style="flex:1;min-width:0">
+        <b>⚙ ${esc(s.id)}</b> <span class="chip">${esc(scope)}</span>${bot?`<span class="chip acc">@${esc(bot)}</span>`:""}
+        <div style="color:var(--muted);margin-top:2px">${esc(s.desc||s.description||"")}</div>
+      </div>
+      <button class="btn small" data-skill="${esc(s.id)}" data-bot="${esc(bot||"")}">View</button>
+    </div>`;
+  const botSections = Object.entries(botSkills).map(([bot, items])=>`
+    <h3 style="margin:16px 0 6px">@${esc(bot)} <span class="chip">${items.length} skill${items.length>1?"s":""}</span> <span style="color:var(--muted);font-size:11.5px">synced from harness</span></h3>
+    ${items.map(s=>row(s,"bot",bot)).join("")}`).join("");
+  g.innerHTML = `
+    <h3 style="margin:0 0 6px">Global <span class="chip">${global.length}</span></h3>
+    ${global.length? global.map(s=>row(s,"global","")).join("") : '<div class="empty"><div class="big">📖</div>No global skills yet</div>'}
+    ${botSections}
+    ${drafts.length?`<h3 style="margin:16px 0 6px">Drafts — awaiting approval <span class="chip">${drafts.length}</span></h3>${drafts.map(s=>row(s,"draft","")).join("")}`:""}`;
+  g.querySelectorAll("[data-skill]").forEach(btn=>btn.onclick=async ()=>{
+    try{
+      const d = await api("/api/skills/content?id="+encodeURIComponent(btn.dataset.skill)+"&bot="+encodeURIComponent(btn.dataset.bot||""));
+      openModal(`<h3>⚙ ${esc(d.id)}${d.bot?` <span class="chip acc">@${esc(d.bot)}</span>`:""}</h3>
+        ${d.description?`<p style="color:var(--muted);font-size:12px">${esc(d.description)}</p>`:""}
+        <pre style="white-space:pre-wrap;font-size:12px;max-height:55vh;overflow:auto;background:var(--bg2);padding:8px;border-radius:8px">${esc(d.body||"(empty)")}</pre>
+        <div style="margin-top:8px;text-align:right"><button class="btn" onclick="closeModal()">Close</button></div>`);
+    }catch(e){ toast("Skill", e.message, "err"); }
+  });
 }
 
 /* ═══════════════════════════ cron ═══════════════════════════ */
@@ -3047,7 +3088,7 @@ function renderBackbones(){
         <span class="chip acc">${esc(b.id)}</span>
         ${b.connected?`<span class="chip ok">connected</span>`:""}</h3>
       <p>${b.routes.length? "routes: "+b.routes.map(esc).join(", ") : "fallback only"}</p>
-      ${b.connected?`<p style="font-size:12px;color:var(--muted);word-break:break-all">harness: ${esc(b.harness_path)} · ${b.agents||0} agent(s)</p>`:""}
+      ${b.connected?`<p style="font-size:12px;color:var(--muted);word-break:break-all">harness: ${esc(b.harness_path)} · ${b.agents||0} local agent(s)${b.remote_agents?` + <b>${b.remote_agents}</b> remote profile(s)`:""}</p>`:""}
       <div class="row"><span class="chip" id="bv-${esc(b.id)}"></span>
         ${b.remote_supported?`<span class="chip ${b.remote&&b.remote.logged_in?"ok":""}" id="br-${esc(b.id)}">${b.remote&&b.remote.url?`remote: ${esc(b.remote.url)}${b.remote.logged_in?" · "+esc(b.remote.user||"logged in"):" · logged out"}`:"remote: not configured"}</span>`:""}
       </div>
@@ -3205,7 +3246,7 @@ async function openSyncModal(harness){
           <div><b>@${esc(a.name)}</b> <span class="chip">${esc(a.harness)}</span>${a.remote?'<span class="chip acc">🌐 remote profile</span>':""}${a.synced?'<span class="chip ok">imported</span>':""}</div>
           <div style="color:var(--muted);margin-top:2px">${esc(a.description||"")}</div>
           <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">
-            ${(a.skills||[]).map(s=>`<span class="chip">⚙ ${esc(s)}</span>`).join("")}
+            ${(a.skills||[]).length?`<span class="chip" title="skills are imported with the agent and listed on the Skills page">⚙ ${a.skills.length} skill${a.skills.length>1?"s":""}</span>`:""}
             ${(a.memory_files||[]).length?`<span class="chip">🧠 ${a.memory_files.length} mem</span>`:""}
           </div>
         </div>

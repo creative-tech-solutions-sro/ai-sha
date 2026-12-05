@@ -83,6 +83,11 @@ class AishaConfig:
     # connected external harnesses — [harness] table (id -> install root)
     harness: dict[str, str] = field(default_factory=dict)
 
+    # web UI server — [webui] table
+    webui_host: str = "127.0.0.1"
+    webui_port: int = 8756
+    webui_lan: bool = False          # true → bind 0.0.0.0 (pairing required)
+
     # ------------------------------------------------------------------
     def resolve(self, p: Path) -> Path:
         return p if p.is_absolute() else (self.root / p)
@@ -125,6 +130,7 @@ _DEFAULTS: dict[str, Any] = {
     "providers": {},
     "vector": {"enabled": False, "path": ""},
     "harness": {},
+    "webui": {"host": "127.0.0.1", "port": 8756, "lan": False},
 }
 
 
@@ -265,6 +271,7 @@ def load_config(root: Path | None = None) -> AishaConfig:
         str(k): str(v) for k, v in (data.get("harness") or {}).items()
         if str(v).strip()
     }
+    webui = data.get("webui") or {}
 
     data_dir = Path(data.get("data_dir", str(home / "data"))).expanduser()
 
@@ -291,6 +298,9 @@ def load_config(root: Path | None = None) -> AishaConfig:
         vector_path=(Path(str(vector["path"])).expanduser()
                      if str(vector.get("path") or "").strip() else None),
         harness=harness,
+        webui_host=str(webui.get("host") or "127.0.0.1"),
+        webui_port=int(webui.get("port") or 8756),
+        webui_lan=bool(webui.get("lan", False)),
     )
     # provider keys/secrets: ~/.aisha/.env then <root>/.env (real env wins)
     for env_file in (home / ".env", root / ".env"):
