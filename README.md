@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/screenshots/logo.svg" alt="AISHA logo" width="96">
+</p>
+
 # AISHA — Autonomous Intelligent Super Human Assistant
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://python.org)
