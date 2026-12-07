@@ -51,6 +51,10 @@ from-scratch agent execution harness written in Python 3.12. It is designed for
 deterministic, fail-closed agent execution with strict budget and context safety,
 structured skill distillation, and persistent memory across runs.
 
+<p align="center">
+  <img src="docs/screenshots/dashboard.jpg" alt="AISHA dashboard" width="720">
+</p>
+
 The system prioritizes:
 
 1. **Deterministic, Fail-Closed Verification Gates** — No side-effects or commits
@@ -102,6 +106,10 @@ src/aisha/
 ├── tools/               # Self-registering tools (shell, files, web, mcp, app_gen)
 └── core/ui.py           # Live preview, visual feedback, inspector, task DAG
 ```
+
+<p align="center">
+  <img src="docs/screenshots/settings.jpg" alt="AISHA settings" width="720">
+</p>
 
 ### Feature Matrix
 
